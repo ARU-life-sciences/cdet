@@ -136,3 +136,13 @@ for tolid, out in (("drGeuUrba1", "drGeuUrba1.1"), ("drAilAlti1", "drAilAlti1.1"
     rows = [(nm[r.chrom], int(r.start), int(r.end), f"{r.chrom}_cen", "cen_region")
             for r in cap[cap.genome == tolid].itertuples()]
     write(out, rows, Path(str(fa) + ".fai"))
+
+# --- Luzula sylvatica lpLuzSylv1.1: CENH3 units re-called from ENA ChIP reads (authors' assembly unobtainable) --
+# luzula/recall_cenh3.sh on Lustre: SRR29833401 (CENH3) vs SRR29833397 (A-beads no-antibody control),
+# bowtie2 --very-sensitive-local, MACS3 broad + epic2 consensus (each merged at 50 kb), units merged at 150 kb.
+fa = Path(subprocess.run(["tol", "-f", "lpLuzSylv1"], capture_output=True, text=True, check=True).stdout.strip())
+rows = []
+for i, line in enumerate(open(RAW / "luzula_cenh3_units_recalled_lpLuzSylv1.1.bed"), 1):
+    c, s, e = line.split("\t")[:3]
+    rows.append((c, int(s), int(e), f"cenh3_unit_{i}", "cenh3"))
+write("lpLuzSylv1.1", rows, Path(str(fa) + ".fai"))

@@ -28,7 +28,7 @@ Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/
 | `array` | centromeric satellite array as published | ddAraThal4.1 (CEN178), mo17_t2t (CentC) |
 | `active_hor` | live alpha-satellite HOR array (censat name `...H#L`, all members live) | chm13v2.0 |
 | `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*) | chm13v2.0 |
-| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22 |
+| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, lpLuzSylv1.1 (re-called units) |
 | `point` | point centromere (CDEI-III) | sacCer_R64 |
 | `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
 | `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas) | drGeuUrba1.1, drAilAlti1.1 |
@@ -81,9 +81,23 @@ their reported CentC % (arrays are CentC/CRM mosaics). CEN5 and CEN8 CENH3 domai
 SUPER_N to INSDC names with the ToL name_mapping. Base unknown (irrelevant at 1 kb rounding). Only names and bounds
 were checked. Ailanthus SUPER_32 is the unplaced scaffold CAMPEX010000001.1.
 
+**lpLuzSylv1.1 (Luzula sylvatica, holocentric).** The 358 published CENH3 units (Mata-Sucre et al. 2024, source data
+Fig. 1f) are on the authors' own assembly (`Luzula_sylvatica_asm.hic.chr.FINAL.fasta`, Zenodo 14007621, HiC_scaffold_N
+names). It is not lpLuzSylv1.1: its chromosomes are 6-7 Mb longer each (Chr1 84.5 vs SUPER_1 77.2 Mb; 468 vs 431 Mb in
+total), and Zenodo returns 403 to every farm address, so the units could not be lifted. The truth BED is instead a
+**re-call** on lpLuzSylv1.1 with the authors' own pipeline (their chip_seq_peak_calling notebook):
+`luzula/recall_cenh3.sh` on Lustre maps ENA SRR29833401 (CENH3) and SRR29833397 (no-antibody A beads, their
+control for the rabbit antibody) with `bowtie2 --very-sensitive-local` (92.6% / 97.0% aligned, mostly multi-mapping),
+calls MACS3 `--broad` and epic2 peaks, merges each at 50 kb, keeps the overlapping consensus, and merges units at
+150 kb. ENA has one CENH3 run, so their replicate intersection is skipped, and their chromatin-input control is only
+on Zenodo. The result: 220 units, 35.0 Mb (paper: 358, 66.0 Mb), median 92 kb (paper 114 kb), 27-43 per chromosome
+(paper 51-76). At the unit midpoint, 153 show the Lusy1 period (124 bp or multiples), 18 Lusy2 (174 bp) and 43 no
+tandem signal (the paper reports 232 Lusy1, 96 Lusy2 and 33 satellite-free units), so Lusy2 units are
+under-recalled. Treat this set as a lower bound on CENH3 occupancy, good for "is it holocentric and on which
+satellite" but not for unit-level recall. BAMs are kept under `luzula/` on Lustre for re-calling.
+
 **Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
-(holocentric Lepidoptera); Luzula sylvatica lpLuzSylv1.1 (holocentric with CENH3 on satellite units; the 358 units
-in `truth_raw` are on the authors' assembly and still need lifting); Juncus effusus lpJunEffu1.1 (monocentric,
+(holocentric Lepidoptera); Juncus effusus lpJunEffu1.1 (monocentric,
 atlas class Satellite with 152 and 167 bp families). `truth_raw/cap_atlas_genome_classes.tsv` gives atlas classes
 for 193 genomes as a silver standard for classification.
 
@@ -104,3 +118,12 @@ edit-distance step, because `--rmtemp` had already deleted the `_out` directory 
 Its timing therefore covers everything except that last step; rerun without `--rmtemp` for a clean exit.
 (`comparators/trash/finalize_trash.sh` could not append the row from the compute node because `/software` is
 read-only there, so the row was added by hand.)
+
+TRASH_2 is github.com/vlothec/TRASH_2 at 735bb6edfd (2026-10-22; CAP pins the fork MellifluousJDG/TRASH_2 at
+4074700), run as `Rscript TRASH.R -f ddAraThal4.1.fa -o OUT -p 8` with CAP's defaults (max_rep_size 1000,
+min_rep_size 7). `comparators/trash2/run_trash2.sh` builds a throwaway conda env (R 4.4.3, Biostrings, msa,
+mafft, hmmer; exact spec in `trash2/env_explicit.txt`) in node-local /tmp, to spare the team file quota, and must
+`unset R_HOME`, since the farm's R_HOME breaks a Bioconductor post-link script. TRASH_2 finished in 6,036 s with
+1,888 arrays; 84% of the time is step 06 (split regions into arrays), and it kept only 1.6 of 8 cores busy on
+average. CPU-s and memory come from LSF, because the R parallel workers are detached and invisible to
+`/usr/bin/time`.
