@@ -102,8 +102,9 @@ struct CallArgs {
     hic_mapq: u8,
     /// Raw Hi-C read pairs (unaligned CRAM, mates adjacent), mapped here with
     /// rammap; instead of --hic
-    #[arg(long, conflicts_with = "hic")]
-    hic_reads: Option<PathBuf>,
+    /// (several files, comma-separated, go into one map)
+    #[arg(long, conflicts_with = "hic", value_delimiter = ',')]
+    hic_reads: Vec<PathBuf>,
     /// With --hic-reads: read placement, "kmer" (unique minimizers, fast) or "rammap"
     #[arg(long, default_value = "kmer")]
     hic_mapper: String,
@@ -239,12 +240,12 @@ fn call(a: &CallArgs) -> Result<()> {
 
     // Hi-C: check the satellite calls, then fold the evidence into them
     let mut hic_lines: Vec<String> = Vec::new();
-    if a.hic.is_some() || a.hic_reads.is_some() {
+    if a.hic.is_some() || !a.hic_reads.is_empty() {
         let th = Instant::now();
         let ho = hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000 };
-        let (bins, hs) = match (&a.hic, &a.hic_reads) {
+        let (bins, hs) = match (&a.hic, a.hic_reads.as_slice()) {
             (Some(cram), _) => hic::load(cram, &seqs, &is_chrom, &ho)?,
-            (None, Some(reads)) => hic::load_pairs(
+            (None, reads) if !reads.is_empty() => hic::load_pairs(
                 reads,
                 &a.common.fasta,
                 &seqs,
@@ -264,7 +265,7 @@ fn call(a: &CallArgs) -> Result<()> {
                     dedup: !a.hic_keep_dup,
                 },
             )?,
-            (None, None) => unreachable!(),
+            _ => unreachable!(),
         };
         eprintln!("cdet: Hi-C {} in {:.1}s", hs.summary, th.elapsed().as_secs_f64());
         let calls: Vec<Option<(usize, usize)>> =

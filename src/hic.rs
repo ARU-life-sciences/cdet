@@ -246,7 +246,7 @@ fn pair_key(a: &[u8], b: &[u8]) -> u64 {
 /// where a read lands, not how it aligns. Read names and qualities are never
 /// decoded.
 pub fn load_pairs(
-    reads: &Path,
+    reads: &[std::path::PathBuf],
     fasta: &Path,
     seqs: &[SeqInfo],
     is_chrom: &[bool],
@@ -305,7 +305,6 @@ pub fn load_pairs(
         }
     };
     let ti = t0.elapsed().as_secs_f64();
-    let mut r = mmst::open_cram(reads).with_context(|| format!("opening {}", reads.display()))?;
     let want = mmst::Want { seq: true, ..Default::default() };
     let max_pairs = if ro.max_pairs == 0 { u64::MAX } else { ro.max_pairs };
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -313,7 +312,7 @@ pub fn load_pairs(
     let dups = AtomicU64::new(0);
     // raw ToL Hi-C CRAMs hold about 95 bytes per read pair
     let seen = ro.dedup.then(|| {
-        let bytes = std::fs::metadata(reads).map(|m| m.len()).unwrap_or(0);
+        let bytes: u64 = reads.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
         Seen::new((bytes / 95).min(if ro.max_pairs == 0 { u64::MAX } else { ro.max_pairs }))
     });
     // binning on its own thread, so placement never waits for it
@@ -329,7 +328,20 @@ pub fn load_pairs(
             }
             (bn, both)
         });
-        let res = mmst::par::for_each_container_unordered(
+        // every file into the same map and duplicate filter
+        let mut res: Result<()> = Ok(());
+        for path in reads {
+            if pairs.load(Ordering::Relaxed) >= max_pairs {
+                break;
+            }
+            let mut r = match mmst::open_cram(path) {
+                Ok(r) => r,
+                Err(e) => {
+                    res = Err(anyhow::anyhow!("opening {}: {e}", path.display()));
+                    break;
+                }
+            };
+            let one = mmst::par::for_each_container_unordered(
             &mut r,
             &want,
             |_, recs| {
@@ -367,11 +379,16 @@ pub fn load_pairs(
                 total < max_pairs
             },
         );
+            if let Err(e) = one {
+                res = Err(anyhow::anyhow!("{}: {e}", path.display()));
+                break;
+            }
+        }
         drop(btx);
         let (bn, both) = binner.join().expect("binner thread");
         res.map(|_| (bn, both))
     });
-    let (bn, both) = walk.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (bn, both) = walk?;
     let pairs = pairs.into_inner();
     let dups = dups.into_inner();
     let how = match ro.mapper {
