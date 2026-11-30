@@ -1,0 +1,23 @@
+[workspace]
+members = [".", "satin"]
+resolver = "3"
+
+[package]
+name = "cdet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast centromere detection for eukaryotic genome assemblies"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+mmft = { version = "0.6", default-features = false }
+rayon = "1.10"
+satin = { path = "satin", version = "0.1" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"

@@ -1,0 +1,138 @@
+"""Build bench/truth/*.bed (BED6 + kind) from bench/truth_raw and validate against assembly .fai files.
+
+usage: build_truth.py BENCH_DIR ASSEMBLY_DIR ARA_FAI
+"""
+import gzip
+import re
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+BENCH, ASM, ARA_FAI = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+RAW, OUT = BENCH / "truth_raw", BENCH / "truth"
+OUT.mkdir(exist_ok=True)
+
+
+def fai(path):
+    return {l.split("\t")[0]: int(l.split("\t")[1]) for l in open(path)}
+
+
+def natural(chrom):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", chrom)]
+
+
+def write(name, rows, fai_path, order=None):
+    """rows: (chrom, start0, end, name, kind). Validates names and bounds, writes sorted BED6+kind."""
+    lens = fai(fai_path)
+    bad = []
+    for c, s, e, n, k in rows:
+        if c not in lens:
+            bad.append(f"{n}: chrom {c} not in FASTA")
+        elif not (0 <= s < e <= lens[c]):
+            bad.append(f"{n}: {c}:{s}-{e} outside 0..{lens[c]}")
+    if bad:
+        raise SystemExit(f"{name}: " + "; ".join(bad))
+    rank = {c: i for i, c in enumerate(order or lens)}
+    rows = sorted(rows, key=lambda r: (rank[r[0]], r[1], r[2]))
+    with open(OUT / f"{name}.bed", "w") as fh:
+        for c, s, e, n, k in rows:
+            fh.write(f"{c}\t{s}\t{e}\t{n}\t0\t.\t{k}\n")
+    kinds = pd.Series([r[4] for r in rows]).value_counts().to_dict()
+    print(f"{name}: {len(rows)} rows on {len({r[0] for r in rows})} seqs, kinds {kinds}")
+
+
+# --- Arabidopsis Kew-1 on ddAraThal4.1 (Wlodzimierz 2023 Supp Table 3) -------------------------
+# Paper names Chr1-5 -> INSDC OW119596.1-OW119600.1 (ToL name_mapping: SUPER_1-5 = chromosomes 1-5;
+# the paper's Kew-1 scaffold length 136,757,799 = sum of these five).
+d = pd.read_excel(RAW / "wlodzimierz2023_nature_arabidopsis_S3_cen178_arrays.xlsx")
+k = d[d["Accession"] == "Kew-1"]
+ara_map = {f"Chr{i}": f"OW{119595 + i}.1" for i in range(1, 6)}
+rows = []
+for _, r in k.iterrows():
+    n_reg = (k["chr"] == r["chr"]).sum()
+    name = f"CEN{r['chr'][3:]}" + (f"_{int(r['region'])}" if n_reg > 1 else "")
+    assert int(r["end"]) - int(r["start"]) == int(r["width"])
+    # Table coordinates come from TRASH (R, 1-based inclusive); BED start = start - 1.
+    # Kew-1 CEN2 in the table sits 35,040 bp (start) / 35,086 bp (end) before the CEN178 array edges
+    # in ddAraThal4.1 (curated primary = release sequence), so shift it by the mean, +35,063 bp.
+    shift = 35063 if r["chr"] == "Chr2" else 0
+    rows.append((ara_map[r["chr"]], int(r["start"]) - 1 + shift, int(r["end"]) + shift, name, "array"))
+write("ddAraThal4.1", rows, ARA_FAI)
+
+# --- CHM13 v2.0 censat v2.1 ---------------------------------------------------------------------
+rows = []
+for line in open(RAW / "chm13v2.0_censat_v2.1.bed"):
+    f = line.rstrip("\n").split("\t")
+    c, s, e, n = f[0], int(f[1]), int(f[2]), f[3]
+    cls = re.match(r"([A-Za-z0-9]+?)_", n).group(1)
+    inner = re.search(r"\((.*)\)$", n)
+    live = cls == "hor" and inner and all(x.endswith("L") for x in inner.group(1).split(","))
+    kind = "active_hor" if live else "censat_" + ("other" if cls == "censat" else cls)
+    rows.append((c, s, e, n, kind))
+write("chm13v2.0", rows, ASM / "chm13v2.0.fa.gz.fai")
+
+# --- S. cerevisiae R64 point centromeres (SGD features, 1-based inclusive) ------------------------
+rep = [l.rstrip("\n").split("\t") for l in open(ASM / "sacCer_R64.assembly_report.txt") if not l.startswith("#")]
+roman = {r[0]: r[6] for r in rep}
+romans = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV", "XVI"]
+rows = []
+for line in open(RAW / "scerevisiae_SGD_features.tab"):
+    f = line.rstrip("\n").split("\t")
+    if len(f) < 11 or f[1] != "centromere":
+        continue
+    a, b = int(f[9]), int(f[10])
+    rows.append((roman[romans[int(f[8]) - 1]], min(a, b) - 1, max(a, b), f[3], "point"))
+write("sacCer_R64", rows, ASM / "sacCer_R64.fa.gz.fai")
+
+# --- S. pombe regional centromeres (PomBase GFF3, 1-based inclusive) -----------------------------
+kinds = {"regional_centromere": "regional", "regional_centromere_central_core": "core",
+         "regional_centromere_inner_repeat_region": "imr"}
+rows = []
+with gzip.open(RAW / "spombe_pombase.gff3.gz", "rt") as fh:
+    for line in fh:
+        f = line.split("\t")
+        if len(f) > 8 and f[2] in kinds:
+            ident = re.search(r"ID=([^;\n]+)", f[8]).group(1)
+            rows.append((f[0], int(f[3]) - 1, int(f[4]), ident, kinds[f[2]]))
+write("spombe_ASM294v2", rows, ASM / "spombe_ASM294v2.fa.gz.fai")
+
+# --- C. albicans SC5314 A22, both haplotypes (CGD chromosomal_feature, 1-based inclusive) --------
+rows = []
+for line in open(RAW / "calbicans_A22_chromosomal_feature.tab"):
+    if line.startswith("!"):
+        continue
+    f = line.rstrip("\n").split("\t")
+    if len(f) > 6 and f[3] == "centromere":
+        a, b = int(f[5]), int(f[6])
+        hap = re.match(r"Ca22chr(\w+?)([AB])_", f[4])
+        rows.append((f[4], min(a, b) - 1, max(a, b), f"CEN{hap.group(1)}{hap.group(2)}", "cenh3"))
+write("calb_A22", rows, ASM / "calb_A22.fa.gz.fai")
+
+# --- Maize Mo17 T2T: CentC arrays (Supp Table 8) + CENH3 domains (Supp Table 11), 0-based --------
+rep = [l.rstrip("\n").split("\t") for l in open(ASM / "mo17_t2t.assembly_report.txt") if not l.startswith("#")]
+mo_map = {r[0]: r[4] for r in rep}
+x = pd.ExcelFile(RAW / "mo17_t2t_natgenet2023_supp_cenh3_centc.xlsx")
+rows = []
+t8 = pd.read_excel(x, "8", header=None, skiprows=3).iloc[:, :5].dropna()
+for _, r in t8.iterrows():
+    s, e = int(r[2]), int(r[3])
+    assert e - s == int(r[4])
+    rows.append((mo_map[r[1]], s, e, f"CentC_{int(r[0])}", "array"))
+t11 = pd.read_excel(x, "11", header=None, skiprows=3).iloc[:, :4].dropna()
+for _, r in t11.iterrows():
+    s, e = int(r[1]), int(r[2])
+    assert e - s == int(r[3])
+    rows.append((mo_map[r[0]], s, e, f"CEN{r[0][3:]}", "cenh3"))
+write("mo17_t2t", rows, ASM / "mo17_t2t.fa.gz.fai")
+
+# --- CAP atlas TE centromeres on ToL assemblies (193centromeres repo *_cent.coord, SUPER_N names) --
+# Regions drawn by the atlas authors (rounded to 1 kb); mapped to INSDC names via ToL name_mapping.
+import subprocess
+cap = pd.read_csv(RAW / "cap_atlas_te_centromere_coords.tsv", sep="\t")
+for tolid, out in (("drGeuUrba1", "drGeuUrba1.1"), ("drAilAlti1", "drAilAlti1.1")):
+    fa = Path(subprocess.run(["tol", "-f", tolid], capture_output=True, text=True, check=True).stdout.strip())
+    nm = {l.split("\t")[1]: l.split("\t")[0] for l in open(fa.parent / fa.name.replace(".fa.gz", ".name_mapping.tsv"))}
+    rows = [(nm[r.chrom], int(r.start), int(r.end), f"{r.chrom}_cen", "cen_region")
+            for r in cap[cap.genome == tolid].itertuples()]
+    write(out, rows, Path(str(fa) + ".fai"))

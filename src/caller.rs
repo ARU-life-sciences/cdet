@@ -1,0 +1,357 @@
+//! Centromere caller (M2): from satellite arrays to a genome class and one
+//! call per chromosome.
+//!
+//! Families are scored genome-wide, not array by array ("largest array =
+//! centromere" fails on HSat2/3, knobs, rDNA, subtelomeric satellites). A
+//! centromeric satellite family puts one concentrated, large locus on most
+//! chromosomes:
+//!
+//!   score = carry × concentration × size × dispersion
+//!
+//! - carry: share of chromosomes with a major locus (≥ 20 kb of the family)
+//! - concentration: mean share of a chromosome's family bp in its largest locus
+//! - size: median largest-locus bp, 20 kb → 0 to 500 kb → 1 on a log scale
+//! - dispersion: 1 / (1 + max(0, loci per chromosome − 3) / 3)
+//!
+//! A family on most chromosomes in many loci each (Luzula, Rhynchospora) is
+//! the signature of satellite-based holocentromeres. Telomere-motif and
+//! microsatellite (< 10 bp) families never count. An optional lineage prior
+//! (built-in clade table) overrides the evidence for holocentric clades.
+
+use satin::{Array, Report, Sequence};
+
+/// Arrays of one family on one sequence closer than this form one locus.
+pub const LOCUS_GAP: usize = 100_000;
+/// A locus with at least this much satellite is a major locus.
+pub const MAJOR: usize = 20_000;
+/// Families with shorter monomers are microsatellites.
+pub const MIN_CEN_PERIOD: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prior {
+    HolocentricNoCenh3,
+    HolocentricCenh3,
+    Monocentric,
+}
+
+impl Prior {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Prior::HolocentricNoCenh3 => "holocentric (no CENH3)",
+            Prior::HolocentricCenh3 => "holocentric (CENH3 present)",
+            Prior::Monocentric => "monocentric",
+        }
+    }
+    pub fn holocentric(&self) -> bool {
+        !matches!(self, Prior::Monocentric)
+    }
+}
+
+/// Clade priors (docs/cdet_scoping.typ, table "clade priors"). Checked
+/// most specific first: a genus entry beats its family.
+const CLADES: &[(&str, Prior)] = &[
+    // monocentric exceptions inside holocentric-looking clades
+    ("Juncus", Prior::Monocentric),
+    // holocentric, CENH3 present
+    ("Luzula", Prior::HolocentricCenh3),
+    ("Rhynchospora", Prior::HolocentricCenh3),
+    ("Cyperaceae", Prior::HolocentricCenh3),
+    ("Droseraceae", Prior::HolocentricCenh3),
+    ("Nematoda", Prior::HolocentricCenh3),
+    // holocentric, CENH3 lost
+    ("Lepidoptera", Prior::HolocentricNoCenh3),
+    ("Trichoptera", Prior::HolocentricNoCenh3),
+    ("Hemiptera", Prior::HolocentricNoCenh3),
+    ("Psocodea", Prior::HolocentricNoCenh3),
+    ("Phthiraptera", Prior::HolocentricNoCenh3),
+    ("Odonata", Prior::HolocentricNoCenh3),
+    ("Dermaptera", Prior::HolocentricNoCenh3),
+];
+
+/// The prior for a lineage given as taxon names (any separators among
+/// `;`, `,`, `|`, newline); the first table entry found wins.
+pub fn prior_for(lineage: &str) -> Option<(Prior, &'static str)> {
+    let names: Vec<String> = lineage
+        .split([';', ',', '|', '\n'])
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    CLADES
+        .iter()
+        .find(|(c, _)| names.iter().any(|n| n == &c.to_ascii_lowercase()))
+        .map(|&(c, p)| (p, c))
+}
+
+/// Per-family features over chromosomes.
+#[derive(Clone, Debug, Default)]
+pub struct FamilyFeatures {
+    pub family: usize,
+    pub cons_len: usize,
+    pub total_bp: usize,
+    pub carrying: usize,
+    pub chromosomes: usize,
+    pub concentration: f64,
+    pub loci_per_chrom: f64,
+    pub median_major: usize,
+    pub excluded: Option<&'static str>,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Locus {
+    #[allow(dead_code)]
+    pub seq: usize,
+    pub start: usize,
+    pub end: usize,
+    /// satellite bp in the locus
+    pub sat_bp: usize,
+    /// arrays (indices into the report), largest first
+    pub arrays: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Confidence::High => "high",
+            Confidence::Medium => "medium",
+            Confidence::Low => "low",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChromCall {
+    pub seq: usize,
+    pub locus: Option<Locus>,
+    pub confidence: Option<Confidence>,
+    /// other candidate loci of the centromeric families on this chromosome
+    pub alternatives: usize,
+    pub second_bp: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Calls {
+    pub class: String,
+    pub confidence: Confidence,
+    pub prior: Option<(Prior, &'static str)>,
+    pub features: Vec<FamilyFeatures>,
+    pub centromeric: Vec<usize>,
+    pub chroms: Vec<ChromCall>,
+}
+
+fn telomeric(cons: &[u8]) -> bool {
+    // TTAGGG (vertebrates), TTTAGGG (plants), TTAGG (insects), TTGGGG,
+    // TTAGGC; either strand, any rotation
+    const MOTIFS: [&[u8]; 5] = [b"TTAGGG", b"TTTAGGG", b"TTAGG", b"TTGGGG", b"TTAGGC"];
+    if cons.is_empty() {
+        return false;
+    }
+    let text = satin::seq::decode(cons).into_bytes();
+    let rc = satin::seq::decode(&satin::seq::revcomp(cons)).into_bytes();
+    MOTIFS.iter().any(|m| {
+        let unit: Vec<u8> = m.iter().copied().cycle().take(m.len() * 4).collect();
+        let k = 5.min(m.len());
+        let kmers: std::collections::HashSet<&[u8]> = unit.windows(k).collect();
+        let frac = |t: &[u8]| {
+            let n = t.len().saturating_sub(k - 1).max(1);
+            t.windows(k).filter(|w| kmers.contains(w)).count() as f64 / n as f64
+        };
+        frac(&text).max(frac(&rc)) >= 0.5
+    })
+}
+
+/// Loci of the given families on each sequence: arrays merged across gaps
+/// of at most [`LOCUS_GAP`].
+pub fn loci(arrays: &[Array], fams: &[usize], nseq: usize) -> Vec<Vec<Locus>> {
+    let mut by: Vec<Vec<usize>> = vec![Vec::new(); nseq];
+    for (i, a) in arrays.iter().enumerate() {
+        if fams.contains(&a.family) {
+            by[a.seq].push(i);
+        }
+    }
+    by.into_iter()
+        .enumerate()
+        .map(|(seq, mut idx)| {
+            idx.sort_by_key(|&i| arrays[i].start);
+            let mut out: Vec<Locus> = Vec::new();
+            for i in idx {
+                let a = &arrays[i];
+                match out.last_mut() {
+                    Some(l) if a.start <= l.end + LOCUS_GAP => {
+                        l.end = l.end.max(a.end);
+                        l.sat_bp += a.len();
+                        l.arrays.push(i);
+                    }
+                    _ => out.push(Locus { seq, start: a.start, end: a.end, sat_bp: a.len(), arrays: vec![i] }),
+                }
+            }
+            for l in out.iter_mut() {
+                l.arrays.sort_by_key(|&i| std::cmp::Reverse(arrays[i].len()));
+            }
+            out
+        })
+        .collect()
+}
+
+fn features(r: &Report, is_chrom: &[bool]) -> Vec<FamilyFeatures> {
+    let nseq = is_chrom.len();
+    let nchrom = is_chrom.iter().filter(|&&c| c).count();
+    (0..r.families.len())
+        .map(|f| {
+            let fam = &r.families[f];
+            let mut ft = FamilyFeatures {
+                family: f,
+                cons_len: fam.consensus.len(),
+                total_bp: fam.total_bp,
+                chromosomes: nchrom,
+                ..Default::default()
+            };
+            if fam.consensus.len() < MIN_CEN_PERIOD {
+                ft.excluded = Some("microsatellite");
+            } else if telomeric(&fam.consensus) {
+                ft.excluded = Some("telomeric motif");
+            }
+            let per = loci(&r.arrays, &[f], nseq);
+            let (mut conc, mut nloci, mut majors) = (Vec::new(), Vec::new(), Vec::new());
+            for (seq, ls) in per.iter().enumerate() {
+                if !is_chrom[seq] || ls.is_empty() {
+                    continue;
+                }
+                let cbp: usize = ls.iter().map(|l| l.sat_bp).sum();
+                let big = ls.iter().map(|l| l.sat_bp).max().unwrap_or(0);
+                if big >= MAJOR {
+                    conc.push(big as f64 / cbp as f64);
+                    nloci.push(ls.iter().filter(|l| l.sat_bp >= MAJOR).count() as f64);
+                    majors.push(big);
+                }
+            }
+            ft.carrying = conc.len();
+            if !conc.is_empty() {
+                ft.concentration = conc.iter().sum::<f64>() / conc.len() as f64;
+                ft.loci_per_chrom = nloci.iter().sum::<f64>() / nloci.len() as f64;
+                majors.sort_unstable();
+                ft.median_major = majors[majors.len() / 2];
+            }
+            if ft.excluded.is_none() && nchrom > 0 {
+                let carry = ft.carrying as f64 / nchrom as f64;
+                let size = ((ft.median_major.max(1) as f64 / MAJOR as f64).ln() / 25f64.ln()).clamp(0.0, 1.0);
+                let disp = 1.0 / (1.0 + (ft.loci_per_chrom - 3.0).max(0.0) / 3.0);
+                ft.score = carry * ft.concentration * size * disp;
+            }
+            ft
+        })
+        .collect()
+}
+
+/// Is a family the signature of satellite-based holocentromeres?
+fn holo_satellite(f: &FamilyFeatures) -> bool {
+    f.excluded.is_none()
+        && f.chromosomes > 0
+        && f.carrying as f64 >= 0.5 * f.chromosomes as f64
+        && f.loci_per_chrom >= 8.0
+        && f.concentration <= 0.6
+}
+
+pub fn call(r: &Report, seqs: &[Sequence], is_chrom: &[bool], lineage: Option<&str>) -> Calls {
+    let feats = features(r, is_chrom);
+    let prior = lineage.and_then(prior_for);
+    let best_f = feats.iter().filter(|f| f.excluded.is_none()).max_by(|a, b| a.score.total_cmp(&b.score));
+    let best = best_f.map(|f| f.score).unwrap_or(0.0);
+    let best_bp = best_f.map(|f| f.total_bp).unwrap_or(0);
+    // a dispersed family that outweighs the best concentrated one is the
+    // centromeric satellite of a holocentric genome (Luzula's 124 bp unit,
+    // 69 Mb in ~20 loci per chromosome, against a 5 Mb block satellite)
+    let holo = feats.iter().any(|f| holo_satellite(f) && f.total_bp >= 2 * best_bp);
+    let (class, confidence, sat) = match prior {
+        Some((p, _)) if p.holocentric() => {
+            let c = if holo { "holocentric (prior; satellite-based units)" } else { "holocentric (prior)" };
+            (c.to_string(), Confidence::High, false)
+        }
+        _ if holo => ("holocentric (dispersed centromeric satellite)".to_string(), Confidence::Medium, false),
+        _ if best >= 0.5 => ("satellite".to_string(), Confidence::High, true),
+        _ if best >= 0.25 => ("satellite".to_string(), Confidence::Low, true),
+        _ => ("no satellite centromere".to_string(), Confidence::Medium, false),
+    };
+    let centromeric: Vec<usize> = if sat {
+        feats
+            .iter()
+            .filter(|f| f.excluded.is_none() && f.score >= 0.25f64.max(0.5 * best))
+            .map(|f| f.family)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let per = loci(&r.arrays, &centromeric, seqs.len());
+    let chroms = (0..seqs.len())
+        .filter(|&s| is_chrom[s])
+        .map(|s| {
+            let mut ls = per[s].clone();
+            ls.sort_by_key(|l| std::cmp::Reverse(l.sat_bp));
+            let second = ls.get(1).map(|l| l.sat_bp).unwrap_or(0);
+            let alternatives = ls.len().saturating_sub(1);
+            let top = ls.into_iter().next();
+            let confidence = top.as_ref().map(|l| {
+                if l.sat_bp >= 100_000 && l.sat_bp >= 3 * second {
+                    Confidence::High
+                } else if l.sat_bp >= 50_000 && l.sat_bp >= 2 * second {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                }
+            });
+            ChromCall { seq: s, locus: top, confidence, alternatives, second_bp: second }
+        })
+        .collect();
+    Calls { class, confidence, prior, features: feats, centromeric, chroms }
+}
+
+/// Which sequences are chromosomes: those whose FASTA description names a
+/// chromosome, if any does; otherwise those at least 2% of the longest
+/// (and 100 kb), or at least `min_len` when given.
+pub fn chromosomes(seqs: &[Sequence], descs: &[String], min_len: Option<usize>) -> Vec<bool> {
+    if let Some(m) = min_len {
+        return seqs.iter().map(|s| s.len() >= m).collect();
+    }
+    let named: Vec<bool> = descs
+        .iter()
+        .map(|d| {
+            let d = d.to_ascii_lowercase();
+            d.contains("chromosome") && !d.contains("unlocalized") && !d.contains("unplaced")
+        })
+        .collect();
+    if named.iter().any(|&b| b) {
+        return named;
+    }
+    let longest = seqs.iter().map(|s| s.len()).max().unwrap_or(0);
+    let m = (longest / 50).max(100_000);
+    seqs.iter().map(|s| s.len() >= m).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clade_prior() {
+        assert_eq!(prior_for("Eukaryota; Metazoa; Arthropoda; Insecta; Lepidoptera; Pieridae").unwrap().0, Prior::HolocentricNoCenh3);
+        assert_eq!(prior_for("Viridiplantae;Poales;Juncaceae;Juncus").unwrap().0, Prior::Monocentric);
+        assert_eq!(prior_for("Viridiplantae;Poales;Juncaceae;Luzula").unwrap().0, Prior::HolocentricCenh3);
+        assert!(prior_for("Eukaryota;Metazoa;Chordata;Mammalia").is_none());
+    }
+
+    #[test]
+    fn telomere_families() {
+        let enc = satin::seq::encode;
+        assert!(telomeric(&enc(b"TTTAGGG")));
+        assert!(telomeric(&enc(b"CCCTAACCCTAA")));
+        assert!(telomeric(&enc(b"TTAGGTTAGGTTAGG")));
+        assert!(!telomeric(&enc(b"AAAACACTAACCAACCTTCTTCTTGCTTCTCAAAGCTTTCATGGTGTAGCCAAAG")));
+    }
+}

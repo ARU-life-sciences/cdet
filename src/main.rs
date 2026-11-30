@@ -1,0 +1,260 @@
+mod caller;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use satin::{Params, Report, Sequence};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// cdet: fast centromere detection for eukaryotic genome assemblies.
+#[derive(Parser)]
+#[command(version, about, long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Call centromeres: genome class plus one call per chromosome (runs `arrays` too)
+    Call(CallArgs),
+    /// Find satellite (tandem-repeat) arrays: consensus, monomers, HORs, families
+    Arrays(ArraysArgs),
+}
+
+#[derive(Args)]
+struct CommonArgs {
+    /// Assembly FASTA (plain, gzip, BGZF or zstd)
+    fasta: PathBuf,
+    /// Output prefix
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Also write PREFIX.monomers.tsv (one row per monomer copy)
+    #[arg(long)]
+    monomers: bool,
+    /// Threads (default: $LSB_DJOB_NUMPROC, else all cores)
+    #[arg(short = 'j', long)]
+    threads: Option<usize>,
+    #[command(flatten)]
+    engine: EngineArgs,
+}
+
+#[derive(Args)]
+struct ArraysArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(Args)]
+struct CallArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    /// Lineage as taxon names separated by ';' (e.g. from GoaT or ENA), for the clade prior
+    #[arg(long)]
+    lineage: Option<String>,
+    /// Treat sequences of at least this many bp as chromosomes (default: FASTA
+    /// descriptions naming a chromosome, else >= 2% of the longest)
+    #[arg(long)]
+    min_chrom: Option<usize>,
+}
+
+#[derive(Args)]
+struct EngineArgs {
+    /// k-mer size for the repeat scan (4-13)
+    #[arg(long, default_value_t = 11)]
+    k: usize,
+    /// Longest period looked for (bp)
+    #[arg(long, default_value_t = 10_000)]
+    max_period: u32,
+    /// Shortest array reported (bp)
+    #[arg(long, default_value_t = 1_000)]
+    min_len: usize,
+    /// Fewest monomer copies in an array
+    #[arg(long, default_value_t = 3)]
+    min_copies: usize,
+    /// Copies less alike than this to the consensus count against an array
+    #[arg(long, default_value_t = 0.65)]
+    min_identity: f64,
+    /// Consensus identity for two arrays to share a family
+    #[arg(long, default_value_t = 0.7)]
+    family_identity: f64,
+}
+
+impl EngineArgs {
+    fn params(&self) -> Params {
+        Params {
+            k: self.k,
+            max_period: self.max_period,
+            min_len: self.min_len,
+            min_copies: self.min_copies,
+            min_identity: self.min_identity,
+            family_identity: self.family_identity,
+            ..Params::default()
+        }
+    }
+}
+
+fn threads(t: Option<usize>) -> usize {
+    t.or_else(|| std::env::var("LSB_DJOB_NUMPROC").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .max(1)
+}
+
+/// Reads every sequence as 2-bit codes, with its FASTA description.
+fn load(path: &Path, threads: usize) -> Result<(Vec<Sequence>, Vec<String>)> {
+    let mut r = mmft::open_with_threads(path, threads.clamp(1, 8))
+        .with_context(|| format!("opening {}", path.display()))?;
+    let (mut seqs, mut descs) = (Vec::new(), Vec::new());
+    while let Some(rec) = r.next()? {
+        let name = String::from_utf8_lossy(rec.id()).into_owned();
+        descs.push(rec.desc().map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default());
+        seqs.push(Sequence::from_ascii(name, &rec.bases()));
+    }
+    Ok((seqs, descs))
+}
+
+fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
+    let mut s = prefix.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
+    let p = with_suffix(prefix, suffix);
+    Ok(BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?))
+}
+
+/// Loads the assembly, finds arrays and writes the array outputs.
+fn run_arrays(a: &CommonArgs) -> Result<(Vec<Sequence>, Vec<String>, Report, Instant)> {
+    let nt = threads(a.threads);
+    rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
+    let p = a.engine.params();
+    anyhow::ensure!((4..=13).contains(&p.k), "--k must be 4-13");
+    let t0 = Instant::now();
+    let (seqs, descs) = load(&a.fasta, nt)?;
+    let total: usize = seqs.iter().map(|s| s.len()).sum();
+    eprintln!("cdet: read {} sequences, {} bp in {:.1}s", seqs.len(), total, t0.elapsed().as_secs_f64());
+    let r = satin::find_arrays(&seqs, &p);
+    let t = &r.timings;
+    eprintln!(
+        "cdet: scan {:.1}s ({} regions, {} bp), arrays {:.1}s ({} rough), HOR {:.1}s, families {:.1}s",
+        t.scan_s, t.regions, t.region_bp, t.arrays_s, t.rough, t.hor_s, t.families_s
+    );
+    let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
+    eprintln!("cdet: {} arrays ({} bp), {} families", r.arrays.len(), arr_bp, r.families.len());
+    satin::report::write_arrays(&mut create(&a.out, ".arrays.tsv")?, &r, &seqs)?;
+    satin::report::write_families(&mut create(&a.out, ".families.tsv")?, &r, &seqs)?;
+    if a.monomers {
+        satin::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r, &seqs)?;
+    }
+    Ok((seqs, descs, r, t0))
+}
+
+fn arrays(a: &ArraysArgs) -> Result<()> {
+    let (_, _, _, t0) = run_arrays(&a.common)?;
+    eprintln!("cdet: done in {:.1}s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn call(a: &CallArgs) -> Result<()> {
+    let (seqs, descs, r, t0) = run_arrays(&a.common)?;
+    let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
+    let c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref());
+    let out = &a.common.out;
+
+    let mut w = create(out, ".centromeres.tsv")?;
+    writeln!(
+        w,
+        "#seq\tseq_len\tcall\tstart\tend\tlength\tsat_bp\tfamily\tperiod\thor_mult\thor_unit_bp\tidentity\tconfidence\talt_loci\tsecond_bp"
+    )?;
+    let fam_of = |i: usize| format!("F{}", r.arrays[i].family + 1);
+    for cc in &c.chroms {
+        let s = &seqs[cc.seq];
+        match &cc.locus {
+            Some(l) => {
+                let main = &r.arrays[l.arrays[0]];
+                let (hm, hu) = main.hor.as_ref().map(|h| (h.mult, h.unit_bp)).unwrap_or((0, 0));
+                let mut fams: Vec<String> = l.arrays.iter().map(|&i| fam_of(i)).collect();
+                fams.dedup();
+                fams.sort();
+                fams.dedup();
+                writeln!(
+                    w,
+                    "{}\t{}\tcentromere\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
+                    s.name,
+                    s.len(),
+                    l.start,
+                    l.end,
+                    l.end - l.start,
+                    l.sat_bp,
+                    fams.join(","),
+                    main.period(),
+                    hm,
+                    hu,
+                    main.identity(),
+                    cc.confidence.map(|x| x.name()).unwrap_or("-"),
+                    cc.alternatives,
+                    cc.second_bp
+                )?;
+            }
+            None => {
+                let what = if c.class.starts_with("holocentric") { "holocentric" } else { "none" };
+                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t0\t0", s.name, s.len())?;
+            }
+        }
+    }
+
+    let mut g = create(out, ".genome.tsv")?;
+    writeln!(g, "class\t{}", c.class)?;
+    writeln!(g, "confidence\t{}", c.confidence.name())?;
+    writeln!(g, "prior\t{}", c.prior.map(|(p, n)| format!("{} ({n})", p.name())).unwrap_or_else(|| "-".into()))?;
+    writeln!(g, "chromosomes\t{}", c.chroms.len())?;
+    let called = c.chroms.iter().filter(|x| x.locus.is_some()).count();
+    writeln!(g, "called\t{called}")?;
+    writeln!(
+        g,
+        "centromeric_families\t{}",
+        if c.centromeric.is_empty() {
+            "-".to_string()
+        } else {
+            c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
+        }
+    )?;
+    writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded")?;
+    let mut fs: Vec<&caller::FamilyFeatures> = c.features.iter().collect();
+    fs.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.total_bp.cmp(&a.total_bp)));
+    for f in fs.iter().take(20) {
+        writeln!(
+            g,
+            "F{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.2}\t{}\t{:.3}\t{}",
+            f.family + 1,
+            f.cons_len,
+            f.total_bp,
+            f.carrying,
+            f.chromosomes,
+            f.concentration,
+            f.loci_per_chrom,
+            f.median_major,
+            f.score,
+            f.excluded.unwrap_or("-")
+        )?;
+    }
+    eprintln!(
+        "cdet: {} ({}); {called}/{} chromosomes called; done in {:.1}s",
+        c.class,
+        c.confidence.name(),
+        c.chroms.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match &cli.cmd {
+        Cmd::Call(a) => call(a),
+        Cmd::Arrays(a) => arrays(a),
+    }
+}

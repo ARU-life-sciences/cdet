@@ -1,0 +1,27 @@
+# Raw truth sources (downloaded 2026-11-30 during cdet scoping and benchmark build)
+
+| File | Source | Content |
+|---|---|---|
+| wlodzimierz2023_nature_arabidopsis_S3_cen178_arrays.xlsx | Wlodzimierz et al. 2023 Nature, 41586_2023_6062_MOESM5_ESM = Supp Table 3 (fetched 2026-11-30 18:15) | CEN178 array regions (chr, region, start, end, width), 66 A. thaliana accessions; Kew-1 rows name `ddAraThal4.1.primary.fa` (= ToL ddAraThal4.1, GCA_933208065.1) |
+| wlodzimierz2023_nature_arabidopsis_S1_assembly_metadata.xlsx | same paper, MOESM3 = Supp Table 1 | Assembly/sequencing metadata per accession. This file was first saved under the S3 name by mistake; renamed 2026-11-30. Kew-1 scaffold length 136,757,799 = sum of the five ddAraThal4.1 chromosomes |
+| mo17_t2t_natgenet2023_supp_cenh3_centc.xlsx | Chen et al. 2023 Nat Genet Mo17 T2T, 41588_2023_1419_MOESM4_ESM | Supp Table 8 CentC arrays, Supp Table 11 CENH3 ChIP domains (GCA_022117705.1); 0-based (telomere rows run 0..chromosome length) |
+| matasucre2024_luzula_sourcedata_fig1f_cenh3_units.xlsx | Mata-Sucre et al. 2024 Nat Commun, Source Data 41467_2024_53944_MOESM13_ESM | CENH3 units, Luzula sylvatica (authors' assembly; not yet lifted to lpLuzSylv1.1) |
+| scerevisiae_SGD_features.tab | downloads.yeastgenome.org/curation/chromosomal_feature/SGD_features.tab | point centromeres (CEN features), R64, 1-based |
+| spombe_pombase.gff3.gz | PomBase GFF3 | regional_centromere, central_core, inner repeats; nuclear sequence = ASM294v2 |
+| calbicans_A22_chromosomal_feature.tab | CGD C_albicans_SC5314_A22_current_chromosomal_feature.tab (version A22-s09-m01-r01) | Cse4 centromeres, both haplotypes |
+| chm13v2.0_censat_v2.1.bed | s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/annotation/chm13v2.0_censat_v2.1.bed (newest on the bucket, 2026-11-30) | T2T censat annotation, UCSC names, 0-based BED9; live HORs named `...H#L` |
+| cap_atlas_genome_classes.tsv | github.com/vlothec/193centromeres te_and_gap_analysis/additional_info/dtol_plant_attributes.txt (code repo of the CAP atlas, bioRxiv 10.64898/2026.09.17.752431) | Per-genome centromere class for 193 atlas genomes (Satellite 78, Transposon 54, Holocentric 23, Holocentric+sat 6, Mixed 14, Unknown 18) with centromeric satellite names; silver-standard class labels (rows after 193 are blank) |
+| cap_atlas_te_centromere_coords.tsv | same repo, additional_info/{drAilAlti1,drGeuUrba1,drMalDome5,drMalSylv7}_cent.coord, concatenated with a genome column | Author-drawn TE centromere regions (SUPER_N names, rounded to 1 kb). Geum and Ailanthus turned into truth BEDs; the Malus pair are not, because ToL has moved to drMalDome5.3 / drMalSylv7.3 and the coordinates' version is unknown |
+
+The CAP atlas per-genome centromere coordinates for all 193 genomes are in the paper's "Supplemental Data 1",
+which was not available from bioRxiv on 2026-11-30 (no supplementary files listed) and is not in either repo.
+
+Searched but not found: a CHM13 CENP-A CDR BED (not on the T2T S3 bucket, UCSC hs1 hub or the T2T browser hub).
+The Eichler lab publishes CDR-Finder v1.3 calls for the five non-human ape T2Ts as bigBed at
+eichlerlab.gs.washington.edu/help/glogsdon/t2t_primates/frozen_repaired_assemblies_cdr-finder/v1.3/
+(mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2; plus `..._cenp-a_cutnrun/` and `..._hor_array_coordinates/`
+in the parent directory). For CHM13 itself a CDR set would have to be called (CDR-Finder or centrodip on the
+T2T ONT methylation).
+
+Not yet fetched (see docs/cdet_scoping.pdf, benchmark section): HG002 cenSat, P. falciparum 3D7, HGSVC3,
+Drosophila CUT&Tag peaks, chicken GGswu, garlic, M. oryzae, Cryptococcus, C. elegans.

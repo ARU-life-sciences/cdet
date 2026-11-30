@@ -1,0 +1,103 @@
+# cdet benchmark data
+
+Built 2026-11-30. `manifest.tsv` lists every benchmark assembly; `truth/<assembly>.bed` holds known centromere
+intervals for the ones that have them; `comparators.tsv` has TRASH and FasTAN timings.
+
+## Files
+
+- `manifest.tsv`: `assembly`, `species`, `fasta` (absolute path), `truth_bed` (relative to this directory, or `-`),
+  `expected_class` (satellite / point / regional / holocentric / te / unknown), `source`, `notes`.
+- `truth/*.bed`: BED6 + `kind`, no header: chrom, start (0-based), end, name, score 0, strand `.`, kind.
+  Every chrom name exists in the manifest FASTA and every interval lies inside its sequence
+  (checked by `scripts/build_truth.py`, which refuses to write otherwise).
+- `truth_raw/`: original downloads, described in `truth_raw/SOURCES.md`.
+- `scripts/build_truth.py`: rebuilds all truth BEDs from `truth_raw/`. Run from any directory other than
+  `truth_raw` (openpyxl lives in user site-packages, so use `python3 -E -P`, not `-I`):
+  `python3 -E -P scripts/build_truth.py $PWD /lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/assemblies $(dirname $(tol -f ddAraThal4))/GCA_933208065.1.fa.gz.fai`
+- `scripts/check_cen178.py FASTA BED`: CEN178 k-mer density at each interval edge and the dominant tandem period inside.
+- `scripts/ano2bed.awk`: `ONEview X.1ano | awk -v OFS='\t' -f ano2bed.awk` turns FasTAN masks into BED (name = period, score = FasTAN X score).
+
+Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/assemblies/` as BGZF with `.fai` and
+`.gzi` (sequence IDs kept as in the source, descriptions dropped). ToL assemblies are used in place (`tol -f ID`).
+`ddAraThal4.1.fa` there is an uncompressed copy made only because TRASH needs a plain `.fa`.
+
+## Kinds
+
+| kind | meaning | sets |
+|---|---|---|
+| `array` | centromeric satellite array as published | ddAraThal4.1 (CEN178), mo17_t2t (CentC) |
+| `active_hor` | live alpha-satellite HOR array (censat name `...H#L`, all members live) | chm13v2.0 |
+| `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*) | chm13v2.0 |
+| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22 |
+| `point` | point centromere (CDEI-III) | sacCer_R64 |
+| `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
+| `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas) | drGeuUrba1.1, drAilAlti1.1 |
+
+For locus scoring use `active_hor` (CHM13), `array` (Arabidopsis), `cenh3` (Mo17, Candida), `point`, `regional`,
+`cen_region`; for core scoring use `cenh3` (Mo17) and `core` (S. pombe).
+
+## Per-set provenance and caveats
+
+**ddAraThal4.1 (Arabidopsis Kew-1).** Wlodzimierz et al. 2023 Supp Table 3 (MOESM5), rows for Kew-1 on
+`ddAraThal4.1.primary.fa`. The file first saved as "S3" was actually Supp Table 1; both are now in `truth_raw` under
+correct names. Name mapping: paper Chr1-5 = SUPER_1-5 = OW119596.1-OW119600.1 (ToL name_mapping; lengths rank the
+same way, and the paper's Kew-1 total of 136,757,799 bp equals the sum of the five chromosomes). Coordinates are
+taken as 1-based inclusive (TRASH/R), so BED start = start - 1; `width` = end - start in the table, so the difference
+is 1 bp either way. Checked against the sequence with a CEN178 k-mer and lag-autocorrelation test: every interval
+has a 178 bp period (356 bp dimer second) and 90-100% of interior 10 kb bins are CEN178-dense. CEN1, CEN3, CEN4_1
+and CEN4_2 edges agree with the first and last CEN178 k-mer within 0.1-1.5 kb. **CEN2 is offset in the paper**: its
+table interval starts 35,040 bp before the array and ends 35,086 bp before the array end, although the curated
+primary FASTA the paper names is identical to the release (case aside). The truth BED shifts CEN2 by +35,063 bp (to
+3,949,704-5,676,973); FasTAN independently puts the array start at 3,949,681. A separate 35 kb CEN178 block lies
+11 kb beyond the CEN2 end and is not in the truth. CEN5 edges are sparse: the first CEN178 k-mer is ~3.5 kb inside the
+start, the array is sparse for its first ~45 kb, and blocks continue to ~15.64 Mb past the 15.627 Mb end, so expect
+up to ~15 kb disagreement there. No CENH3 data
+for Kew-1 (CENH3 ChIP exists for Col-0, Ler-0, Cvi-0, Tanz-0).
+
+**chm13v2.0.** censat v2.1 BED (newest on the T2T bucket), all 2,523 rows kept. 35 rows are `active_hor` (all
+members of the bracketed HOR name end in `L`), covering 24 chromosomes; several chromosomes have the live array
+split into 2-3 pieces by other satellites (chr3, chr4, chr5, chr8, chr16, chr19, chr21), and `hor_2_3`, which mixes
+live and inactive HORs, stays `censat_hor`. FASTA is the T2T analysis set `chm13v2.0.fa.gz` (UCSC names chr1..chrM,
+soft-masked, same sequence as GCA_009914755.4). Live HOR interiors show the 171/340 bp alpha-satellite period. No
+CHM13 CDR BED exists publicly, so there is no `cdr` kind (see `truth_raw/SOURCES.md`).
+
+**sacCer_R64.** SGD `centromere` features (1-based, C-strand rows have start > stop) mapped from chromosome numbers
+to RefSeq NC_ names via the GCF_000146045.2 assembly report. CDEIII core (TCCGAA) found in 15/16 and CDEI
+(CACRTG) in 13/16, as expected for known CDE variants.
+
+**spombe_ASM294v2.** PomBase GFF3 and PomBase FASTA (names I, II, III); nuclear chromosome lengths and accessions are
+identical in ASM294v2 and v3 (only MT changed). imr left/right are inverted repeats for cen1 and cen3 (checked).
+
+**calb_A22.** CGD `centromere` features for haplotypes A and B (8 chromosomes x 2), 1-based; FASTA is the matching
+CGD file `C_albicans_SC5314_version_A22-s09-m01-r01_chromosomes.fasta.gz`. Not checked against sequence (unique
+sequence, no motif).
+
+**mo17_t2t.** Supp Table 8 (17 CentC arrays) and Supp Table 11 (10 CENH3 ChIP domains, 10 kb bins). Coordinates are
+0-based half-open (telomere rows in Supp Table 12 run 0..chromosome length). chr1-10 = CM039150.1-CM039159.1 from the
+assembly report; lengths match. All CentC arrays show the 156 bp period in 6-20 of 20 sampled 3 kb windows, tracking
+their reported CentC % (arrays are CentC/CRM mosaics). CEN5 and CEN8 CENH3 domains contain no CentC.
+
+**drGeuUrba1.1, drAilAlti1.1.** CAP atlas TE-centromere regions (from the atlas code repo, rounded to 1 kb) mapped
+SUPER_N to INSDC names with the ToL name_mapping. Base unknown (irrelevant at 1 kb rounding). Only names and bounds
+were checked. Ailanthus SUPER_32 is the unplaced scaffold CAMPEX010000001.1.
+
+**Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
+(holocentric Lepidoptera); Luzula sylvatica lpLuzSylv1.1 (holocentric with CENH3 on satellite units; the 358 units
+in `truth_raw` are on the authors' assembly and still need lifting); Juncus effusus lpJunEffu1.1 (monocentric,
+atlas class Satellite with 152 and 167 bp families). `truth_raw/cap_atlas_genome_classes.tsv` gives atlas classes
+for 193 genomes as a silver standard for classification.
+
+## Comparators
+
+Outputs under `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/comparators/<tool>/<assembly>/`; timings in
+`comparators.tsv` (wall time from `/usr/bin/time`, max memory from LSF via `bdone`). The `trash/0.0.1-c3` module is
+the original R TRASH (`TRASH_run.sh`, github.com/vlothec/TRASH), not TRASH_2. Its parallel unit is one sequence per
+core, so it ran with 5 cores (5 chromosomes) and `--rmtemp`. FasTAN 0.8 needs a GDB for `-m`/`-p`, so each run is
+`FAtoGDB` (fastga/1.2-c1) then `FasTAN -vamp -T2`; outputs are `.1aln`, `.1ano` and a BED made with `ano2bed.awk`.
+
+cdet rows time a frozen copy of the build of 2026-11-30 19:07 (`comparators/cdet/bin/cdet-0.1.0-7175663`) running
+`cdet call -j 2`, in the same `yesterday` queue as FasTAN, so threads match. Nodes may still differ between jobs.
+
+The TRASH row (job 942844, started 18:09) is appended automatically by `comparators/trash/finalize_trash.sh`, run as
+LSF job 949956 with `-w 'ended(942844)'`. It records the LSF state, so a failed run is visible too. Chr2 finished
+after 46 min; the other chromosomes were still running at 19:16.
