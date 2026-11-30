@@ -1,4 +1,5 @@
 mod caller;
+mod hic;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -58,6 +59,12 @@ struct CallArgs {
     /// descriptions naming a chromosome, else >= 2% of the longest)
     #[arg(long)]
     min_chrom: Option<usize>,
+    /// Hi-C alignments (CRAM 3.0, sequence names as in the assembly): writes PREFIX.hic.tsv
+    #[arg(long)]
+    hic: Option<PathBuf>,
+    /// Minimum MAPQ for Hi-C contacts
+    #[arg(long, default_value_t = 10)]
+    hic_mapq: u8,
 }
 
 #[derive(Args)]
@@ -161,28 +168,85 @@ fn arrays(a: &ArraysArgs) -> Result<()> {
 fn call(a: &CallArgs) -> Result<()> {
     let (seqs, descs, r, t0) = run_arrays(&a.common)?;
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
-    let c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref());
+    let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref());
     let out = &a.common.out;
+    let sat_class = c.class.clone();
+
+    // Hi-C: check the satellite calls, then fold the evidence into them
+    let mut hic_lines: Vec<String> = Vec::new();
+    if let Some(cram) = &a.hic {
+        let th = Instant::now();
+        let (bins, hs) =
+            hic::load(cram, &seqs, &is_chrom, &hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000 })?;
+        eprintln!("cdet: Hi-C {} in {:.1}s", hs.summary, th.elapsed().as_secs_f64());
+        let calls: Vec<Option<(usize, usize)>> =
+            c.chroms.iter().map(|cc| cc.locus.as_ref().map(|l| (l.start, l.end))).collect();
+        let hr = hic::analyse(&bins, &calls);
+        // array cores map poorly, so the Hi-C peak sits on their flanks
+        let tol = (10 * hr.bin).max(1_000_000);
+        let mut w = create(out, ".hic.tsv")?;
+        writeln!(w, "#seq\tsat_start\tsat_end\tsat_enrichment\thic_start\thic_end\thic_enrichment\tdistance\tagree")?;
+        for (cc, h) in c.chroms.iter().zip(&hr.per_chrom) {
+            let (cs, ce) =
+                cc.locus.as_ref().map(|l| (l.start.to_string(), l.end.to_string())).unwrap_or((".".into(), ".".into()));
+            let ce_ = h.call_enrichment.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into());
+            let (ps, pe, pv) = h.predicted.unwrap_or((0, 0, 0.0));
+            let (dist, agree) = match &cc.locus {
+                Some(l) => {
+                    let d = if pe <= l.start {
+                        l.start - pe
+                    } else if ps >= l.end {
+                        ps - l.end
+                    } else {
+                        0
+                    };
+                    (d.to_string(), if d <= tol { "yes" } else { "no" })
+                }
+                None => (".".to_string(), "."),
+            };
+            writeln!(w, "{}\t{cs}\t{ce}\t{ce_}\t{ps}\t{pe}\t{pv:.2}\t{dist}\t{agree}", seqs[cc.seq].name)?;
+        }
+        hic_lines.push(format!("hic_bin\t{}", hr.bin));
+        hic_lines.push(format!(
+            "hic_contacts\t{} ({} on chromosomes, {:.3} trans)",
+            hs.contacts,
+            hs.used,
+            hs.trans as f64 / hs.used.max(1) as f64
+        ));
+        let ce = hr.call_enrichment.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into());
+        hic_lines.push(format!("hic_satellite_call_enrichment\t{ce}"));
+        hic_lines.push(format!("hic_predicted_enrichment\t{:.2}", hr.predicted_enrichment));
+        hic_lines.push(format!("hic_end_enrichment\t{:.2}", hr.end_enrichment));
+        let informative = hr.predicted_enrichment >= caller::HIC_INFORMATIVE;
+        hic_lines.push(format!("hic_informative\t{}", if informative { "yes" } else { "no" }));
+        eprintln!(
+            "cdet: Hi-C bin {} bp; satellite calls trans O/E {ce}; Hi-C-only centromeres O/E {:.2}; chromosome ends O/E {:.2}",
+            hr.bin, hr.predicted_enrichment, hr.end_enrichment
+        );
+        let pred: Vec<Option<(usize, usize, f64)>> = hr.per_chrom.iter().map(|h| h.predicted).collect();
+        caller::integrate_hic(&mut c, &pred, hr.predicted_enrichment, tol);
+    }
 
     let mut w = create(out, ".centromeres.tsv")?;
     writeln!(
         w,
-        "#seq\tseq_len\tcall\tstart\tend\tlength\tsat_bp\tfamily\tperiod\thor_mult\thor_unit_bp\tidentity\tconfidence\talt_loci\tsecond_bp"
+        "#seq\tseq_len\tcall\tstart\tend\tlength\tsat_bp\tfamily\tperiod\thor_mult\thor_unit_bp\tidentity\tconfidence\tsource\talt_loci\tsecond_bp\tnote"
     )?;
     let fam_of = |i: usize| format!("F{}", r.arrays[i].family + 1);
     for cc in &c.chroms {
         let s = &seqs[cc.seq];
+        let conf = cc.confidence.map(|x| x.name()).unwrap_or("-");
+        let note = if cc.note.is_empty() { "-" } else { cc.note.as_str() };
         match &cc.locus {
-            Some(l) => {
+            Some(l) if !l.arrays.is_empty() => {
                 let main = &r.arrays[l.arrays[0]];
                 let (hm, hu) = main.hor.as_ref().map(|h| (h.mult, h.unit_bp)).unwrap_or((0, 0));
                 let mut fams: Vec<String> = l.arrays.iter().map(|&i| fam_of(i)).collect();
-                fams.dedup();
                 fams.sort();
                 fams.dedup();
                 writeln!(
                     w,
-                    "{}\t{}\tcentromere\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
+                    "{}\t{}\tcentromere\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{conf}\t{}\t{}\t{}\t{note}",
                     s.name,
                     s.len(),
                     l.start,
@@ -194,14 +258,26 @@ fn call(a: &CallArgs) -> Result<()> {
                     hm,
                     hu,
                     main.identity(),
-                    cc.confidence.map(|x| x.name()).unwrap_or("-"),
+                    cc.source,
                     cc.alternatives,
                     cc.second_bp
                 )?;
             }
+            Some(l) => {
+                writeln!(
+                    w,
+                    "{}\t{}\tcentromere\t{}\t{}\t{}\t0\t.\t.\t.\t.\t.\t{conf}\t{}\t0\t0\t{note}",
+                    s.name,
+                    s.len(),
+                    l.start,
+                    l.end,
+                    l.end - l.start,
+                    cc.source
+                )?;
+            }
             None => {
                 let what = if c.class.starts_with("holocentric") { "holocentric" } else { "none" };
-                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t0\t0", s.name, s.len())?;
+                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{note}", s.name, s.len())?;
             }
         }
     }
@@ -209,6 +285,7 @@ fn call(a: &CallArgs) -> Result<()> {
     let mut g = create(out, ".genome.tsv")?;
     writeln!(g, "class\t{}", c.class)?;
     writeln!(g, "confidence\t{}", c.confidence.name())?;
+    writeln!(g, "satellite_class\t{sat_class}")?;
     writeln!(g, "prior\t{}", c.prior.map(|(p, n)| format!("{} ({n})", p.name())).unwrap_or_else(|| "-".into()))?;
     writeln!(g, "chromosomes\t{}", c.chroms.len())?;
     let called = c.chroms.iter().filter(|x| x.locus.is_some()).count();
@@ -222,6 +299,9 @@ fn call(a: &CallArgs) -> Result<()> {
             c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
         }
     )?;
+    for l in &hic_lines {
+        writeln!(g, "{l}")?;
+    }
     writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded")?;
     let mut fs: Vec<&caller::FamilyFeatures> = c.features.iter().collect();
     fs.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.total_bp.cmp(&a.total_bp)));

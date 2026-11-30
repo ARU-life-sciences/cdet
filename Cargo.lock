@@ -81,6 +81,7 @@ dependencies = [
  "anyhow",
  "clap",
  "mmft",
+ "mmst",
  "rayon",
  "satin",
 ]
@@ -263,6 +264,14 @@ dependencies = [
  "libdeflater",
  "memchr",
  "memmap2",
+]
+
+[[package]]
+name = "mmst"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rayon",
 ]
 
 [[package]]

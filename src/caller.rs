@@ -109,11 +109,11 @@ pub struct Locus {
     pub arrays: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
-    High,
-    Medium,
     Low,
+    Medium,
+    High,
 }
 
 impl Confidence {
@@ -134,6 +134,11 @@ pub struct ChromCall {
     /// other candidate loci of the centromeric families on this chromosome
     pub alternatives: usize,
     pub second_bp: usize,
+    /// all candidate loci, most satellite first
+    pub candidates: Vec<Locus>,
+    /// evidence behind the call: "satellite", "satellite+hic", "hic"
+    pub source: &'static str,
+    pub note: String,
 }
 
 #[derive(Clone, Debug)]
@@ -296,6 +301,7 @@ pub fn call(r: &Report, seqs: &[Sequence], is_chrom: &[bool], lineage: Option<&s
             ls.sort_by_key(|l| std::cmp::Reverse(l.sat_bp));
             let second = ls.get(1).map(|l| l.sat_bp).unwrap_or(0);
             let alternatives = ls.len().saturating_sub(1);
+            let candidates = ls.clone();
             let top = ls.into_iter().next();
             let confidence = top.as_ref().map(|l| {
                 if l.sat_bp >= 100_000 && l.sat_bp >= 3 * second {
@@ -306,7 +312,17 @@ pub fn call(r: &Report, seqs: &[Sequence], is_chrom: &[bool], lineage: Option<&s
                     Confidence::Low
                 }
             });
-            ChromCall { seq: s, locus: top, confidence, alternatives, second_bp: second }
+            let source = if top.is_some() { "satellite" } else { "-" };
+            ChromCall {
+                seq: s,
+                locus: top,
+                confidence,
+                alternatives,
+                second_bp: second,
+                candidates,
+                source,
+                note: String::new(),
+            }
         })
         .collect();
     Calls { class, confidence, prior, features: feats, centromeric, chroms }
@@ -332,6 +348,64 @@ pub fn chromosomes(seqs: &[Sequence], descs: &[String], min_len: Option<usize>) 
     let longest = seqs.iter().map(|s| s.len()).max().unwrap_or(0);
     let m = (longest / 50).max(100_000);
     seqs.iter().map(|s| s.len() >= m).collect()
+}
+
+/// Predicted Hi-C centromeres at least this enriched make Hi-C informative.
+pub const HIC_INFORMATIVE: f64 = 2.0;
+
+/// Folds Hi-C evidence into the calls. `pred[i]`: Hi-C-only centromere
+/// (start, end, O/E) for chromosome i (in `c.chroms` order); `tol`: how far
+/// (bp) a call may sit from the Hi-C peak and still agree (array cores map
+/// poorly, so the peak sits on their flanks).
+pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], overall: f64, tol: usize) {
+    if overall < HIC_INFORMATIVE || c.class.starts_with("holocentric") {
+        return;
+    }
+    let dist = |l: &Locus, s: usize, e: usize| -> usize {
+        if e <= l.start {
+            l.start - e
+        } else if s >= l.end {
+            s - l.end
+        } else {
+            0
+        }
+    };
+    let satellite = c.class == "satellite";
+    for (cc, p) in c.chroms.iter_mut().zip(pred) {
+        let Some((ps, pe, oe)) = *p else { continue };
+        if satellite {
+            match &cc.locus {
+                Some(l) if dist(l, ps, pe) <= tol => {
+                    cc.source = "satellite+hic";
+                    cc.confidence = cc.confidence.map(|x| if x == Confidence::Low { Confidence::Medium } else { Confidence::High });
+                }
+                Some(_) => {
+                    if let Some(alt) = cc.candidates.iter().skip(1).find(|l| dist(l, ps, pe) <= tol) {
+                        cc.locus = Some(alt.clone());
+                        cc.source = "satellite+hic";
+                        cc.confidence = Some(Confidence::Medium);
+                        cc.note = "Hi-C chose a smaller satellite locus".into();
+                    } else {
+                        cc.confidence = Some(Confidence::Low);
+                        cc.note = format!("Hi-C peak at {ps}-{pe}");
+                    }
+                }
+                None => {
+                    cc.locus = Some(Locus { seq: cc.seq, start: ps, end: pe, sat_bp: 0, arrays: Vec::new() });
+                    cc.source = "hic";
+                    cc.confidence = Some(if oe >= HIC_INFORMATIVE { Confidence::Medium } else { Confidence::Low });
+                }
+            }
+        } else {
+            cc.locus = Some(Locus { seq: cc.seq, start: ps, end: pe, sat_bp: 0, arrays: Vec::new() });
+            cc.source = "hic";
+            cc.confidence = Some(if oe >= HIC_INFORMATIVE { Confidence::Medium } else { Confidence::Low });
+        }
+    }
+    if !satellite {
+        c.class = "hic (centromere clustering; no satellite centromere)".into();
+        c.confidence = Confidence::Medium;
+    }
 }
 
 #[cfg(test)]

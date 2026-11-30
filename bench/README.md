@@ -98,6 +98,9 @@ core, so it ran with 5 cores (5 chromosomes) and `--rmtemp`. FasTAN 0.8 needs a 
 cdet rows time a frozen copy of the build of 2026-11-30 19:07 (`comparators/cdet/bin/cdet-0.1.0-7175663`) running
 `cdet call -j 2`, in the same `yesterday` queue as FasTAN, so threads match. Nodes may still differ between jobs.
 
-The TRASH row (job 942844, started 18:09) is appended automatically by `comparators/trash/finalize_trash.sh`, run as
-LSF job 949956 with `-w 'ended(942844)'`. It records the LSF state, so a failed run is visible too. Chr2 finished
-after 46 min; the other chromosomes were still running at 19:16.
+TRASH (job 942844) ran for 1 h 35 min at 5 cores (23,476 CPU-s, 4.62 GB LSF max) and wrote its main outputs
+(`Summary.of.repetitive.regions...csv` with 427 regions, `all.repeats...csv`, GFF). It then exited 1 in the final
+edit-distance step, because `--rmtemp` had already deleted the `_out` directory that step writes to (a TRASH bug).
+Its timing therefore covers everything except that last step; rerun without `--rmtemp` for a clean exit.
+(`comparators/trash/finalize_trash.sh` could not append the row from the compute node because `/software` is
+read-only there, so the row was added by hand.)
