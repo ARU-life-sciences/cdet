@@ -482,6 +482,8 @@ fn refine(b: &Bins, pred: &[usize], lens: &[usize]) -> Vec<Option<(usize, usize,
     for _ in 0..10 {
         let mut changed = false;
         for ci in 0..nc {
+            // within the coarse neighbourhood, pool all partners: outlier
+            // partners matter for finding the neighbourhood, not the peak in it
             let others: Vec<usize> = (0..nc).filter(|&cj| cj != ci).flat_map(|cj| nb(cj, c[cj], S)).collect();
             let (lo, hi) = win[ci];
             if let Some(best) = (lo..hi)
@@ -547,6 +549,31 @@ fn trans_cov(b: &Bins) -> (Vec<f64>, f64) {
     }
     let tot = t.iter().sum::<f64>();
     (t, tot)
+}
+
+/// Pooled O/E over partner chromosomes after dropping the most enriched
+/// quarter of them: clustering raises contacts with most partners, a
+/// translocation, misjoin or library artefact with one or two, and pooling
+/// the rest keeps the counting power a median would lose.
+fn trimmed_pool(mut v: Vec<(f64, f64)>) -> f64 {
+    v.retain(|x| x.1 > 0.0);
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1)));
+    let keep = v.len() - v.len() / 4;
+    let (o, e) = v[..keep].iter().fold((0.0, 0.0), |s, x| (s.0 + x.0, s.1 + x.1));
+    if e > 0.0 { o / e } else { 0.0 }
+}
+
+/// Mean after dropping the largest quarter.
+fn trimmed_mean(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    let keep = v.len() - v.len() / 4;
+    v[..keep].iter().sum::<f64>() / keep as f64
 }
 
 /// Observed and expected trans contacts between bin set `a` and bin set `bs`.
@@ -642,54 +669,83 @@ pub fn analyse(b: &Bins, calls: &[Option<(usize, usize)>]) -> HicResult {
         let i = x - f;
         (i.saturating_sub(1)..=(i + 1).min(nb - 1)).map(|k| f + k).collect()
     };
-    // start: per chromosome, the bin whose best single-partner-chromosome
-    // enrichment summed over partners is highest
-    let mut pred: Vec<usize> = (0..nc)
-        .map(|ci| {
-            let (_, f, nb) = b.chroms[ci];
-            (f..f + nb)
-                .filter(|&a| ok(a))
-                .max_by(|&x, &y| {
-                    let s = |a: usize| -> f64 {
-                        (0..nc)
-                            .filter(|&cj| cj != ci)
-                            .map(|cj| {
-                                let (_, g, mb) = b.chroms[cj];
-                                (g..g + mb)
-                                    .filter(|&c| ok(c))
-                                    .map(|c| b.at(a, c) as f64 * tot / (t[a] * t[c]))
-                                    .fold(0.0, f64::max)
-                            })
-                            .sum()
-                    };
-                    s(x).total_cmp(&s(y))
-                })
-                .unwrap_or(f)
-        })
-        .collect();
-    for _ in 0..10 {
-        let mut changed = false;
-        for ci in 0..nc {
-            let (_, f, nb) = b.chroms[ci];
-            let others: Vec<usize> = (0..nc).filter(|&cj| cj != ci).flat_map(|cj| near(cj, pred[cj])).collect();
-            let best = (f..f + nb).filter(|&a| ok(a)).max_by(|&x, &y| {
-                let r = |a: usize| {
-                    let (o, e) = obs_exp(b, &t, tot, &near(ci, a), &others);
-                    if e > 0.0 { o / e } else { 0.0 }
+    // Coarse search, with partner chromosomes pooled (all counting power) or
+    // trimmed (the most enriched quarter of partners left out, so a
+    // translocation, misjoin or library artefact joining one or two
+    // chromosomes cannot pull a chromosome's call). Each starts per
+    // chromosome at the bin with the best enrichment against each partner
+    // on average, then iterates against the other chromosomes' current calls.
+    let search = |trim: bool| -> Vec<usize> {
+        let agg = |v: Vec<f64>| if trim { trimmed_mean(v) } else { v.iter().sum::<f64>() / v.len().max(1) as f64 };
+        let mut pred: Vec<usize> = (0..nc)
+            .map(|ci| {
+                let (_, f, nb) = b.chroms[ci];
+                let s = |a: usize| -> f64 {
+                    agg((0..nc)
+                        .filter(|&cj| cj != ci)
+                        .map(|cj| {
+                            let (_, g, mb) = b.chroms[cj];
+                            (g..g + mb)
+                                .filter(|&c| ok(c))
+                                .map(|c| b.at(a, c) as f64 * tot / (t[a] * t[c]))
+                                .fold(0.0, f64::max)
+                        })
+                        .collect())
                 };
-                r(x).total_cmp(&r(y))
-            });
-            if let Some(a) = best
-                && a != pred[ci]
-            {
-                pred[ci] = a;
-                changed = true;
+                (f..f + nb).filter(|&a| ok(a)).max_by(|&x, &y| s(x).total_cmp(&s(y))).unwrap_or(f)
+            })
+            .collect();
+        for _ in 0..10 {
+            let mut changed = false;
+            for ci in 0..nc {
+                let (_, f, nb) = b.chroms[ci];
+                let partners: Vec<Vec<usize>> =
+                    (0..nc).filter(|&cj| cj != ci).map(|cj| near(cj, pred[cj])).collect();
+                let r = |a: usize| {
+                    let mine = near(ci, a);
+                    let v: Vec<(f64, f64)> = partners.iter().map(|pb| obs_exp(b, &t, tot, &mine, pb)).collect();
+                    if trim {
+                        trimmed_pool(v)
+                    } else {
+                        let (o, e) = v.iter().fold((0.0, 0.0), |s, x| (s.0 + x.0, s.1 + x.1));
+                        if e > 0.0 { o / e } else { 0.0 }
+                    }
+                };
+                let best = (f..f + nb).filter(|&a| ok(a)).max_by(|&x, &y| r(x).total_cmp(&r(y)));
+                if let Some(a) = best
+                    && a != pred[ci]
+                {
+                    pred[ci] = a;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
+        pred
+    };
+    // The search can settle on any set of mutually clustering loci (in
+    // Impatiens one Hi-C library supports two such sets). Run it from more
+    // than one start and keep the solution with the highest overall
+    // enrichment between its calls, the quantity being maximised.
+    let objective = |pred: &[usize]| -> f64 {
+        let (mut o, mut e) = (0f64, 0f64);
+        for ci in 0..nc {
+            let others: Vec<usize> = (0..nc).filter(|&cj| cj != ci).flat_map(|cj| near(cj, pred[cj])).collect();
+            let (a, b_) = obs_exp(b, &t, tot, &near(ci, pred[ci]), &others);
+            o += a;
+            e += b_;
         }
+        if e > 0.0 { o / e } else { 0.0 }
+    };
+    let candidates = [search(false), search(true)];
+    let scores: Vec<f64> = candidates.iter().map(|p| objective(p)).collect();
+    if std::env::var_os("CDET_DEBUG").is_some() {
+        eprintln!("hic\tsearch objective pooled {:.3} trimmed {:.3}", scores[0], scores[1]);
     }
+    let pick = if scores[1] > scores[0] { 1 } else { 0 };
+    let pred = candidates[pick].clone();
     let (mut po, mut pe) = (0f64, 0f64);
     for ci in 0..nc {
         let (_, f, _) = b.chroms[ci];
