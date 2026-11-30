@@ -99,6 +99,19 @@ struct CallArgs {
     /// Minimum MAPQ for Hi-C contacts
     #[arg(long, default_value_t = 10)]
     hic_mapq: u8,
+    /// Raw Hi-C read pairs (unaligned CRAM, mates adjacent), mapped here with
+    /// rammap; instead of --hic
+    #[arg(long, conflicts_with = "hic")]
+    hic_reads: Option<PathBuf>,
+    /// With --hic-reads: stop after this many read pairs
+    #[arg(long, default_value_t = 50_000_000)]
+    hic_pairs: u64,
+    /// With --hic-reads: map the first this many bases (5' end) of each mate
+    #[arg(long, default_value_t = 75)]
+    hic_trim: usize,
+    /// With --hic-reads: ignore minimizers with more hits than this in the assembly
+    #[arg(long, default_value_t = 50)]
+    hic_max_occ: usize,
 }
 
 #[derive(Args)]
@@ -218,10 +231,21 @@ fn call(a: &CallArgs) -> Result<()> {
 
     // Hi-C: check the satellite calls, then fold the evidence into them
     let mut hic_lines: Vec<String> = Vec::new();
-    if let Some(cram) = &a.hic {
+    if a.hic.is_some() || a.hic_reads.is_some() {
         let th = Instant::now();
-        let (bins, hs) =
-            hic::load(cram, &seqs, &is_chrom, &hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000 })?;
+        let ho = hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000 };
+        let (bins, hs) = match (&a.hic, &a.hic_reads) {
+            (Some(cram), _) => hic::load(cram, &seqs, &is_chrom, &ho)?,
+            (None, Some(reads)) => hic::load_pairs(
+                reads,
+                &a.common.fasta,
+                &seqs,
+                &is_chrom,
+                &ho,
+                &hic::RawOptions { max_pairs: a.hic_pairs, trim: a.hic_trim, max_occ: a.hic_max_occ },
+            )?,
+            (None, None) => unreachable!(),
+        };
         eprintln!("cdet: Hi-C {} in {:.1}s", hs.summary, th.elapsed().as_secs_f64());
         let calls: Vec<Option<(usize, usize)>> =
             c.chroms.iter().map(|cc| cc.locus.as_ref().map(|l| (l.start, l.end))).collect();

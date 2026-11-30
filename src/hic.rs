@@ -64,72 +64,101 @@ fn nice_bin(genome: usize, target: usize) -> usize {
     SIZES.iter().copied().find(|&s| s >= want).unwrap_or(5_000_000)
 }
 
-/// Bins the contacts of `cram` between chromosomes (`is_chrom`).
-pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) -> Result<(Bins, HicStats)> {
-    let genome: usize = seqs.iter().zip(is_chrom).filter(|x| *x.1).map(|x| x.0.len).sum();
-    let size = nice_bin(genome, o.target_bins);
-    let mut chroms = Vec::new();
-    let mut first = 0;
-    for (i, s) in seqs.iter().enumerate() {
-        if is_chrom[i] {
-            let nb = s.len.div_ceil(size);
-            chroms.push((i, first, nb));
-            first += nb;
+/// Accumulates contacts between chromosomes into coarse bins, and trans
+/// contacts into fine bins for local refinement.
+struct Binner {
+    b: Bins,
+    used: u64,
+    trans: u64,
+}
+
+impl Binner {
+    fn new(seqs: &[SeqInfo], is_chrom: &[bool], target_bins: usize) -> Self {
+        let genome: usize = seqs.iter().zip(is_chrom).filter(|x| *x.1).map(|x| x.0.len).sum();
+        let size = nice_bin(genome, target_bins);
+        let mut chroms = Vec::new();
+        let mut first = 0;
+        for (i, s) in seqs.iter().enumerate() {
+            if is_chrom[i] {
+                let nb = s.len.div_ceil(size);
+                chroms.push((i, first, nb));
+                first += nb;
+            }
+        }
+        let n = first;
+        let mut chrom_of = vec![0usize; n];
+        for (ci, &(_, f, nb)) in chroms.iter().enumerate() {
+            chrom_of[f..f + nb].fill(ci);
+        }
+        // fine bins: about a tenth of a coarse bin, at least 10 kb
+        const FINE: [usize; 8] = [10_000, 20_000, 25_000, 50_000, 100_000, 200_000, 250_000, 500_000];
+        let fine = FINE.iter().copied().rev().find(|&f| f <= size / 10).unwrap_or(10_000).min(size);
+        let mut fine_first = Vec::with_capacity(chroms.len());
+        let mut fine_n = 0;
+        for &(si, _, _) in &chroms {
+            fine_first.push(fine_n);
+            fine_n += seqs[si].len.div_ceil(fine);
+        }
+        let lens = chroms.iter().map(|&(si, _, _)| seqs[si].len).collect();
+        let b = Bins {
+            size,
+            chroms,
+            n,
+            m: vec![0u32; n * n],
+            chrom_of,
+            fine,
+            fine_first,
+            fine_n,
+            fine_pairs: Vec::new(),
+            lens,
+        };
+        Self { b, used: 0, trans: 0 }
+    }
+
+    /// Chromosome index of each sequence name.
+    fn chrom_index<'a>(&self, seqs: &'a [SeqInfo]) -> HashMap<&'a str, usize> {
+        self.b.chroms.iter().enumerate().map(|(ci, &(si, _, _))| (seqs[si].name.as_str(), ci)).collect()
+    }
+
+    /// A contact between chromosome `c1` at 0-based `p1` and `c2` at `p2`.
+    #[inline]
+    fn add(&mut self, c1: usize, p1: usize, c2: usize, p2: usize) {
+        let b = &mut self.b;
+        let (f1, f2) = (b.chroms[c1].1, b.chroms[c2].1);
+        let x = f1 + p1 / b.size;
+        let y = f2 + p2 / b.size;
+        if x >= b.n || y >= b.n || p1 >= b.lens[c1] || p2 >= b.lens[c2] {
+            return;
+        }
+        b.m[x * b.n + y] += 1;
+        if x != y {
+            b.m[y * b.n + x] += 1;
+        }
+        self.used += 1;
+        if c1 != c2 {
+            self.trans += 1;
+            let fa = b.fine_first[c1] + p1 / b.fine;
+            let fb = b.fine_first[c2] + p2 / b.fine;
+            b.fine_pairs.push((fa as u32, fb as u32));
         }
     }
-    let n = first;
-    let mut chrom_of = vec![0usize; n];
-    for (ci, &(_, f, nb)) in chroms.iter().enumerate() {
-        chrom_of[f..f + nb].fill(ci);
-    }
+}
+
+/// Bins the contacts of aligned Hi-C reads (`cram`) between chromosomes.
+pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) -> Result<(Bins, HicStats)> {
+    let mut bn = Binner::new(seqs, is_chrom, o.target_bins);
     let mut r = mmst::open_cram(cram).with_context(|| format!("opening {}", cram.display()))?;
-    // CRAM reference ids -> first bin of that chromosome
-    let by_name: HashMap<&str, usize> =
-        chroms.iter().map(|&(si, f, _)| (seqs[si].name.as_str(), f)).collect();
-    let ref_first: Vec<Option<usize>> =
-        r.header.refs.iter().map(|(name, _)| by_name.get(name.as_str()).copied()).collect();
-    if ref_first.iter().all(|x| x.is_none()) {
+    let ci = bn.chrom_index(seqs);
+    let ref_chrom: Vec<Option<usize>> =
+        r.header.refs.iter().map(|(name, _)| ci.get(name.as_str()).copied()).collect();
+    if ref_chrom.iter().all(|x| x.is_none()) {
         anyhow::bail!("no CRAM reference name matches an assembly chromosome");
     }
-    // fine bins: about a tenth of a coarse bin, at least 10 kb
-    const FINE: [usize; 8] = [10_000, 20_000, 25_000, 50_000, 100_000, 200_000, 250_000, 500_000];
-    let fine = FINE.iter().copied().rev().find(|&f| f <= size / 10).unwrap_or(10_000).min(size);
-    let mut fine_first = Vec::with_capacity(chroms.len());
-    let mut fine_n = 0;
-    for &(si, _, _) in &chroms {
-        fine_first.push(fine_n);
-        fine_n += seqs[si].len.div_ceil(fine);
-    }
-    let by_name_ci: HashMap<&str, usize> =
-        chroms.iter().enumerate().map(|(ci, &(si, _, _))| (seqs[si].name.as_str(), ci)).collect();
-    let ref_chrom: Vec<Option<usize>> =
-        r.header.refs.iter().map(|(name, _)| by_name_ci.get(name.as_str()).copied()).collect();
-    let mut fine_pairs: Vec<(u32, u32)> = Vec::new();
-    let mut m = vec![0u32; n * n];
-    let (mut used, mut trans) = (0u64, 0u64);
     let opts = mmst::hic::ContactOptions { min_mapq: o.min_mapq, ..Default::default() };
     let st = mmst::hic::contacts(&mut r, &opts, |cs| {
         for c in cs {
-            let (Some(Some(f1)), Some(Some(f2))) = (ref_first.get(c.r1 as usize), ref_first.get(c.r2 as usize)) else {
-                continue;
-            };
-            let a = f1 + (c.p1.saturating_sub(1) as usize) / size;
-            let b = f2 + (c.p2.saturating_sub(1) as usize) / size;
-            if a >= n || b >= n {
-                continue;
-            }
-            m[a * n + b] += 1;
-            if a != b {
-                m[b * n + a] += 1;
-            }
-            used += 1;
-            if chrom_of[a] != chrom_of[b] {
-                trans += 1;
-                if let (Some(Some(c1)), Some(Some(c2))) = (ref_chrom.get(c.r1 as usize), ref_chrom.get(c.r2 as usize)) {
-                    let fa = fine_first[*c1] + (c.p1.saturating_sub(1) as usize) / fine;
-                    let fb = fine_first[*c2] + (c.p2.saturating_sub(1) as usize) / fine;
-                    fine_pairs.push((fa as u32, fb as u32));
-                }
+            if let (Some(Some(c1)), Some(Some(c2))) = (ref_chrom.get(c.r1 as usize), ref_chrom.get(c.r2 as usize)) {
+                bn.add(*c1, c.p1.saturating_sub(1) as usize, *c2, c.p2.saturating_sub(1) as usize);
             }
         }
     })
@@ -138,9 +167,105 @@ pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) ->
         "{} records, {} primary ({} paired), {} duplicates, {} below MAPQ {}, {} pair + {} chimeric contacts",
         st.records, st.primary, st.paired, st.duplicates, st.low_mapq, o.min_mapq, st.pair_contacts, st.chimeric_contacts
     );
-    let stats = HicStats { contacts: st.pair_contacts + st.chimeric_contacts, used, trans, summary };
-    let lens = chroms.iter().map(|&(si, _, _)| seqs[si].len).collect();
-    Ok((Bins { size, chroms, n, m, chrom_of, fine, fine_first, fine_n, fine_pairs, lens }, stats))
+    let stats = HicStats { contacts: st.pair_contacts + st.chimeric_contacts, used: bn.used, trans: bn.trans, summary };
+    Ok((bn.b, stats))
+}
+
+pub struct RawOptions {
+    /// stop after this many read pairs
+    pub max_pairs: u64,
+    /// map the first this many bases of each read (its 5' end)
+    pub trim: usize,
+    /// ignore minimizers occurring more often than this in the assembly
+    /// (repeats: such reads end up at MAPQ 0 anyway, and their many seed
+    /// hits are what makes chaining slow)
+    pub max_occ: usize,
+}
+
+/// Maps raw (unaligned) Hi-C read pairs with rammap and bins their
+/// contacts. Each mate's 5' end is mapped on its own (as Hi-C mappers do,
+/// so a read through the ligation junction stays at its own end), by
+/// minimizer chaining only, with no base-level alignment: bins of 10 kb and
+/// more need where a read lands, not how it aligns. Read names and
+/// qualities are never decoded.
+pub fn load_pairs(
+    reads: &Path,
+    fasta: &Path,
+    seqs: &[SeqInfo],
+    is_chrom: &[bool],
+    o: &HicOptions,
+    ro: &RawOptions,
+) -> Result<(Bins, HicStats)> {
+    let t0 = std::time::Instant::now();
+    // read the assembly with mmft (rammap's own reader rejects BGZF FASTA)
+    let mut rd = mmft::open(fasta).with_context(|| format!("opening {}", fasta.display()))?;
+    let mut ref_seqs = Vec::new();
+    while let Some(rec) = rd.next()? {
+        ref_seqs.push((String::from_utf8_lossy(rec.id()).into_owned(), rec.bases().into_owned()));
+    }
+    let aligner = rammap::Aligner::builder(rammap::Preset::Sr)
+        .cigar(false)
+        .mid_occ(ro.max_occ.max(1))
+        .from_seqs(ref_seqs)
+        .with_context(|| format!("indexing {}", fasta.display()))?;
+    let ti = t0.elapsed().as_secs_f64();
+    let mut bn = Binner::new(seqs, is_chrom, o.target_bins);
+    let ci = bn.chrom_index(seqs);
+    let target_chrom: Vec<Option<usize>> =
+        aligner.index().seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
+    let mut r = mmst::open_cram(reads).with_context(|| format!("opening {}", reads.display()))?;
+    let want = mmst::Want { seq: true, ..Default::default() };
+    let (q, trim) = (o.min_mapq, ro.trim.max(20));
+    let place = |seq: &[u8]| -> Option<(usize, usize)> {
+        let s = &seq[..seq.len().min(trim)];
+        let res = aligner.map_seq("", s);
+        let m = res.mappings.iter().find(|m| m.is_primary)?;
+        if m.mapq < q as i32 {
+            return None;
+        }
+        let c = (*target_chrom.get(m.target_id as usize)?)?;
+        Some((c, m.target_start as usize))
+    };
+    let (mut pairs, mut both) = (0u64, 0u64);
+    mmst::par::for_each_container(
+        &mut r,
+        64,
+        &want,
+        |_, recs| {
+            let mut out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(recs.len() / 2);
+            let mut n = 0u64;
+            let mut i = 0;
+            while i + 1 < recs.len() {
+                let (a, b) = (&recs[i], &recs[i + 1]);
+                if a.flag & 0x40 == 0 || b.flag & 0x80 == 0 || a.flag & 0x900 != 0 {
+                    i += 1;
+                    continue;
+                }
+                n += 1;
+                if let (Some((c1, p1)), Some((c2, p2))) = (place(&a.seq), place(&b.seq)) {
+                    out.push((c1 as u32, p1 as u32, c2 as u32, p2 as u32));
+                }
+                i += 2;
+            }
+            Ok((n, out))
+        },
+        |(n, out)| {
+            pairs += n;
+            both += out.len() as u64;
+            for (c1, p1, c2, p2) in out {
+                bn.add(c1 as usize, p1 as usize, c2 as usize, p2 as usize);
+            }
+            pairs < ro.max_pairs
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let summary = format!(
+        "index {ti:.1}s; {pairs} read pairs mapped (5' {trim} bp, chaining only, minimizers <= {} hits), {both} with both ends placed at MAPQ >= {q} in {:.1}s",
+        ro.max_occ,
+        t0.elapsed().as_secs_f64() - ti
+    );
+    let stats = HicStats { contacts: both, used: bn.used, trans: bn.trans, summary };
+    Ok((bn.b, stats))
 }
 
 /// Local refinement at `b.fine` resolution within two coarse bins of each

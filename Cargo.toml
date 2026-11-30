@@ -16,6 +16,7 @@ clap = { version = "4.5", features = ["derive", "wrap_help"] }
 mmft = { version = "0.6", default-features = false }
 rayon = "1.10"
 mmst = { path = "../mmst", version = "0.1" }
+rammap-core = { path = "../rammap/rammap-core", default-features = false, features = ["parallel"] }
 satin = { path = "satin", version = "0.1" }
 
 [profile.release]
