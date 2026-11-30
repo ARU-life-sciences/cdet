@@ -190,6 +190,54 @@ pub struct RawOptions {
     /// kmer placer: k-mer size and minimizer window
     pub k: u32,
     pub w: usize,
+    /// skip read pairs whose first 32 bases on both mates were seen before
+    /// (PCR and optical duplicates)
+    pub dedup: bool,
+}
+
+/// Lock-free Bloom filter (two bits per key) for spotting duplicate read
+/// pairs across threads.
+struct Seen {
+    bits: Vec<std::sync::atomic::AtomicU64>,
+    mask: u64,
+}
+
+impl Seen {
+    /// 16-32 bits per expected key (power-of-two size): at most 1.5% of new
+    /// keys look seen.
+    fn new(expected: u64) -> Self {
+        let nbits = (expected.max(1 << 20) * 16).next_power_of_two();
+        let words = (nbits / 64) as usize;
+        Self { bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(), mask: nbits - 1 }
+    }
+
+    /// Records `h`; true if it was (probably) there already.
+    #[inline]
+    fn test_and_set(&self, h: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let a = h & self.mask;
+        let b = (h.rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15) & self.mask;
+        let pa = self.bits[(a >> 6) as usize].fetch_or(1 << (a & 63), Relaxed) & (1 << (a & 63)) != 0;
+        let pb = self.bits[(b >> 6) as usize].fetch_or(1 << (b & 63), Relaxed) & (1 << (b & 63)) != 0;
+        pa && pb
+    }
+}
+
+/// Hash of a read pair's first 32 bases on each mate.
+#[inline]
+fn pair_key(a: &[u8], b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for s in [a, b] {
+        for c in s[..s.len().min(32)].chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
+        }
+        h ^= 0xff;
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
 }
 
 /// Places raw (unaligned) Hi-C read pairs and bins their contacts. Each
@@ -260,49 +308,79 @@ pub fn load_pairs(
     let mut r = mmst::open_cram(reads).with_context(|| format!("opening {}", reads.display()))?;
     let want = mmst::Want { seq: true, ..Default::default() };
     let max_pairs = if ro.max_pairs == 0 { u64::MAX } else { ro.max_pairs };
-    let (mut pairs, mut both) = (0u64, 0u64);
-    mmst::par::for_each_container(
-        &mut r,
-        64,
-        &want,
-        |_, recs| {
-            let mut out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(recs.len() / 2);
-            let mut n = 0u64;
-            let mut i = 0;
-            while i + 1 < recs.len() {
-                let (a, b) = (&recs[i], &recs[i + 1]);
-                if a.flag & 0x40 == 0 || b.flag & 0x80 == 0 || a.flag & 0x900 != 0 {
-                    i += 1;
-                    continue;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let pairs = AtomicU64::new(0);
+    let dups = AtomicU64::new(0);
+    // raw ToL Hi-C CRAMs hold about 95 bytes per read pair
+    let seen = ro.dedup.then(|| {
+        let bytes = std::fs::metadata(reads).map(|m| m.len()).unwrap_or(0);
+        Seen::new((bytes / 95).min(if ro.max_pairs == 0 { u64::MAX } else { ro.max_pairs }))
+    });
+    // binning on its own thread, so placement never waits for it
+    let (btx, brx) = std::sync::mpsc::sync_channel::<Vec<(u32, u32, u32, u32)>>(256);
+    let walk = std::thread::scope(|sc| {
+        let binner = sc.spawn(move || {
+            let mut both = 0u64;
+            for out in brx {
+                both += out.len() as u64;
+                for (c1, p1, c2, p2) in out {
+                    bn.add(c1 as usize, p1 as usize, c2 as usize, p2 as usize);
                 }
-                n += 1;
-                // a pair needs both ends: don't place mate 2 if mate 1 failed
-                if let Some((c1, p1)) = place(&a.seq)
-                    && let Some((c2, p2)) = place(&b.seq)
-                {
-                    out.push((c1 as u32, p1 as u32, c2 as u32, p2 as u32));
+            }
+            (bn, both)
+        });
+        let res = mmst::par::for_each_container_unordered(
+            &mut r,
+            &want,
+            |_, recs| {
+                let mut out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(recs.len() / 2);
+                let (mut n, mut nd) = (0u64, 0u64);
+                let mut i = 0;
+                while i + 1 < recs.len() {
+                    let (a, b) = (&recs[i], &recs[i + 1]);
+                    if a.flag & 0x40 == 0 || b.flag & 0x80 == 0 || a.flag & 0x900 != 0 {
+                        i += 1;
+                        continue;
+                    }
+                    n += 1;
+                    if let Some(sn) = &seen
+                        && sn.test_and_set(pair_key(&a.seq, &b.seq))
+                    {
+                        nd += 1;
+                        i += 2;
+                        continue;
+                    }
+                    // a pair needs both ends: don't place mate 2 if mate 1 failed
+                    if let Some((c1, p1)) = place(&a.seq)
+                        && let Some((c2, p2)) = place(&b.seq)
+                    {
+                        out.push((c1 as u32, p1 as u32, c2 as u32, p2 as u32));
+                    }
+                    i += 2;
                 }
-                i += 2;
-            }
-            Ok((n, out))
-        },
-        |(n, out)| {
-            pairs += n;
-            both += out.len() as u64;
-            for (c1, p1, c2, p2) in out {
-                bn.add(c1 as usize, p1 as usize, c2 as usize, p2 as usize);
-            }
-            pairs < max_pairs
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                dups.fetch_add(nd, Ordering::Relaxed);
+                Ok((n, out))
+            },
+            |(n, out): (u64, Vec<(u32, u32, u32, u32)>)| {
+                let total = pairs.fetch_add(n, Ordering::Relaxed) + n;
+                let _ = btx.send(out);
+                total < max_pairs
+            },
+        );
+        drop(btx);
+        let (bn, both) = binner.join().expect("binner thread");
+        res.map(|_| (bn, both))
+    });
+    let (bn, both) = walk.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let pairs = pairs.into_inner();
+    let dups = dups.into_inner();
     let how = match ro.mapper {
         Mapper::Kmer => format!("unique {}-mer minimizers, w {}", ro.k, ro.w),
         Mapper::Rammap => format!("rammap sr chaining, MAPQ >= {q}"),
     };
     let tm = t0.elapsed().as_secs_f64() - ti;
     let summary = format!(
-        "index {ti:.1}s{index_note}; {pairs} read pairs placed by 5' {trim} bp ({how}) in {tm:.1}s ({:.2} M pairs/s), {both} with both ends placed",
+        "index {ti:.1}s{index_note}; {pairs} read pairs ({dups} duplicates skipped) placed by 5' {trim} bp ({how}) in {tm:.1}s ({:.2} M pairs/s), {both} with both ends placed",
         pairs as f64 / tm.max(1e-9) / 1e6
     );
     let stats = HicStats { contacts: both, used: bn.used, trans: bn.trans, summary };

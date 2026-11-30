@@ -116,6 +116,10 @@ struct CallArgs {
     /// With --hic-reads --hic-mapper rammap: ignore minimizers with more hits than this
     #[arg(long, default_value_t = 50)]
     hic_max_occ: usize,
+    /// With --hic-reads: keep duplicate read pairs (default: skip pairs whose
+    /// first 32 bases on both mates were seen before)
+    #[arg(long)]
+    hic_keep_dup: bool,
 }
 
 #[derive(Args)]
@@ -257,6 +261,7 @@ fn call(a: &CallArgs) -> Result<()> {
                     max_occ: a.hic_max_occ,
                     k: 21,
                     w: 20,
+                    dedup: !a.hic_keep_dup,
                 },
             )?,
             (None, None) => unreachable!(),
