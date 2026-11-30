@@ -2,6 +2,7 @@ mod caller;
 mod eval;
 mod hic;
 
+
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use satin::{Engine, Params, Report, Sequence};
@@ -103,13 +104,16 @@ struct CallArgs {
     /// rammap; instead of --hic
     #[arg(long, conflicts_with = "hic")]
     hic_reads: Option<PathBuf>,
-    /// With --hic-reads: stop after this many read pairs
-    #[arg(long, default_value_t = 50_000_000)]
+    /// With --hic-reads: read placement, "kmer" (unique minimizers, fast) or "rammap"
+    #[arg(long, default_value = "kmer")]
+    hic_mapper: String,
+    /// With --hic-reads: stop after this many read pairs (0: all)
+    #[arg(long, default_value_t = 0)]
     hic_pairs: u64,
-    /// With --hic-reads: map the first this many bases (5' end) of each mate
-    #[arg(long, default_value_t = 75)]
+    /// With --hic-reads: place the first this many bases (5' end) of each mate
+    #[arg(long, default_value_t = 100)]
     hic_trim: usize,
-    /// With --hic-reads: ignore minimizers with more hits than this in the assembly
+    /// With --hic-reads --hic-mapper rammap: ignore minimizers with more hits than this
     #[arg(long, default_value_t = 50)]
     hic_max_occ: usize,
 }
@@ -242,7 +246,18 @@ fn call(a: &CallArgs) -> Result<()> {
                 &seqs,
                 &is_chrom,
                 &ho,
-                &hic::RawOptions { max_pairs: a.hic_pairs, trim: a.hic_trim, max_occ: a.hic_max_occ },
+                &hic::RawOptions {
+                    mapper: match a.hic_mapper.as_str() {
+                        "kmer" => hic::Mapper::Kmer,
+                        "rammap" => hic::Mapper::Rammap,
+                        m => anyhow::bail!("--hic-mapper must be kmer or rammap, not {m}"),
+                    },
+                    max_pairs: a.hic_pairs,
+                    trim: a.hic_trim,
+                    max_occ: a.hic_max_occ,
+                    k: 21,
+                    w: 20,
+                },
             )?,
             (None, None) => unreachable!(),
         };

@@ -171,23 +171,32 @@ pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) ->
     Ok((bn.b, stats))
 }
 
-pub struct RawOptions {
-    /// stop after this many read pairs
-    pub max_pairs: u64,
-    /// map the first this many bases of each read (its 5' end)
-    pub trim: usize,
-    /// ignore minimizers occurring more often than this in the assembly
-    /// (repeats: such reads end up at MAPQ 0 anyway, and their many seed
-    /// hits are what makes chaining slow)
-    pub max_occ: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapper {
+    /// unique-minimizer lookup (crate::place): about a microsecond per read
+    Kmer,
+    /// rammap short-read chaining: about 100-400 microseconds per read
+    Rammap,
 }
 
-/// Maps raw (unaligned) Hi-C read pairs with rammap and bins their
-/// contacts. Each mate's 5' end is mapped on its own (as Hi-C mappers do,
-/// so a read through the ligation junction stays at its own end), by
-/// minimizer chaining only, with no base-level alignment: bins of 10 kb and
-/// more need where a read lands, not how it aligns. Read names and
-/// qualities are never decoded.
+pub struct RawOptions {
+    pub mapper: Mapper,
+    /// stop after this many read pairs (0: all)
+    pub max_pairs: u64,
+    /// place the first this many bases of each read (its 5' end)
+    pub trim: usize,
+    /// rammap: ignore minimizers occurring more often than this
+    pub max_occ: usize,
+    /// kmer placer: k-mer size and minimizer window
+    pub k: u32,
+    pub w: usize,
+}
+
+/// Places raw (unaligned) Hi-C read pairs and bins their contacts. Each
+/// mate's 5' end is placed on its own (as Hi-C mappers do, so a read through
+/// the ligation junction stays at its own end); bins of 10 kb and more need
+/// where a read lands, not how it aligns. Read names and qualities are never
+/// decoded.
 pub fn load_pairs(
     reads: &Path,
     fasta: &Path,
@@ -197,35 +206,60 @@ pub fn load_pairs(
     ro: &RawOptions,
 ) -> Result<(Bins, HicStats)> {
     let t0 = std::time::Instant::now();
-    // read the assembly with mmft (rammap's own reader rejects BGZF FASTA)
-    let mut rd = mmft::open(fasta).with_context(|| format!("opening {}", fasta.display()))?;
-    let mut ref_seqs = Vec::new();
-    while let Some(rec) = rd.next()? {
-        ref_seqs.push((String::from_utf8_lossy(rec.id()).into_owned(), rec.bases().into_owned()));
-    }
-    let aligner = rammap::Aligner::builder(rammap::Preset::Sr)
-        .cigar(false)
-        .mid_occ(ro.max_occ.max(1))
-        .from_seqs(ref_seqs)
-        .with_context(|| format!("indexing {}", fasta.display()))?;
-    let ti = t0.elapsed().as_secs_f64();
     let mut bn = Binner::new(seqs, is_chrom, o.target_bins);
     let ci = bn.chrom_index(seqs);
-    let target_chrom: Vec<Option<usize>> =
-        aligner.index().seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
+    let trim = ro.trim.max(20);
+    let q = o.min_mapq;
+    // one placement function per mapper: read -> (chromosome index, 0-based position)
+    let placer;
+    let aligner;
+    let mut index_note = String::new();
+    let seq_chrom: Vec<Option<usize>>;
+    let place: Box<dyn Fn(&[u8]) -> Option<(usize, usize)> + Sync> = match ro.mapper {
+        Mapper::Kmer => {
+            let genome: u64 = seqs.iter().map(|s| s.len as u64).sum();
+            placer = cdet::place::Placer::build(fasta, genome, ro.k, ro.w)?;
+            index_note = format!(
+                " ({} minimizers, {} MB)",
+                placer.stats.minimizers,
+                placer.stats.slots * 8 / 1_000_000
+            );
+            anyhow::ensure!(placer.n_seqs() == seqs.len(), "placer index and assembly disagree on sequence count");
+            seq_chrom = seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
+            let (p, sc) = (&placer, &seq_chrom);
+            Box::new(move |seq: &[u8]| {
+                let (si, pos) = p.place(seq, trim)?;
+                Some(((*sc.get(si)?)?, pos as usize))
+            })
+        }
+        Mapper::Rammap => {
+            // read the assembly with mmft (rammap's own reader rejects BGZF FASTA)
+            let mut rd = mmft::open(fasta).with_context(|| format!("opening {}", fasta.display()))?;
+            let mut ref_seqs = Vec::new();
+            while let Some(rec) = rd.next()? {
+                ref_seqs.push((String::from_utf8_lossy(rec.id()).into_owned(), rec.bases().into_owned()));
+            }
+            aligner = rammap::Aligner::builder(rammap::Preset::Sr)
+                .cigar(false)
+                .mid_occ(ro.max_occ.max(1))
+                .from_seqs(ref_seqs)
+                .with_context(|| format!("indexing {}", fasta.display()))?;
+            seq_chrom = aligner.index().seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
+            let (al, sc) = (&aligner, &seq_chrom);
+            Box::new(move |seq: &[u8]| {
+                let res = al.map_seq("", &seq[..seq.len().min(trim)]);
+                let m = res.mappings.iter().find(|m| m.is_primary)?;
+                if m.mapq < q as i32 {
+                    return None;
+                }
+                Some(((*sc.get(m.target_id as usize)?)?, m.target_start as usize))
+            })
+        }
+    };
+    let ti = t0.elapsed().as_secs_f64();
     let mut r = mmst::open_cram(reads).with_context(|| format!("opening {}", reads.display()))?;
     let want = mmst::Want { seq: true, ..Default::default() };
-    let (q, trim) = (o.min_mapq, ro.trim.max(20));
-    let place = |seq: &[u8]| -> Option<(usize, usize)> {
-        let s = &seq[..seq.len().min(trim)];
-        let res = aligner.map_seq("", s);
-        let m = res.mappings.iter().find(|m| m.is_primary)?;
-        if m.mapq < q as i32 {
-            return None;
-        }
-        let c = (*target_chrom.get(m.target_id as usize)?)?;
-        Some((c, m.target_start as usize))
-    };
+    let max_pairs = if ro.max_pairs == 0 { u64::MAX } else { ro.max_pairs };
     let (mut pairs, mut both) = (0u64, 0u64);
     mmst::par::for_each_container(
         &mut r,
@@ -242,7 +276,10 @@ pub fn load_pairs(
                     continue;
                 }
                 n += 1;
-                if let (Some((c1, p1)), Some((c2, p2))) = (place(&a.seq), place(&b.seq)) {
+                // a pair needs both ends: don't place mate 2 if mate 1 failed
+                if let Some((c1, p1)) = place(&a.seq)
+                    && let Some((c2, p2)) = place(&b.seq)
+                {
                     out.push((c1 as u32, p1 as u32, c2 as u32, p2 as u32));
                 }
                 i += 2;
@@ -255,14 +292,18 @@ pub fn load_pairs(
             for (c1, p1, c2, p2) in out {
                 bn.add(c1 as usize, p1 as usize, c2 as usize, p2 as usize);
             }
-            pairs < ro.max_pairs
+            pairs < max_pairs
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let how = match ro.mapper {
+        Mapper::Kmer => format!("unique {}-mer minimizers, w {}", ro.k, ro.w),
+        Mapper::Rammap => format!("rammap sr chaining, MAPQ >= {q}"),
+    };
+    let tm = t0.elapsed().as_secs_f64() - ti;
     let summary = format!(
-        "index {ti:.1}s; {pairs} read pairs mapped (5' {trim} bp, chaining only, minimizers <= {} hits), {both} with both ends placed at MAPQ >= {q} in {:.1}s",
-        ro.max_occ,
-        t0.elapsed().as_secs_f64() - ti
+        "index {ti:.1}s{index_note}; {pairs} read pairs placed by 5' {trim} bp ({how}) in {tm:.1}s ({:.2} M pairs/s), {both} with both ends placed",
+        pairs as f64 / tm.max(1e-9) / 1e6
     );
     let stats = HicStats { contacts: both, used: bn.used, trans: bn.trans, summary };
     Ok((bn.b, stats))
