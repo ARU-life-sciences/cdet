@@ -18,7 +18,7 @@
 //! microsatellite (< 10 bp) families never count. An optional lineage prior
 //! (built-in clade table) overrides the evidence for holocentric clades.
 
-use satin::{Array, Report, Sequence};
+use satin::{Array, Report, SeqInfo};
 
 /// Arrays of one family on one sequence closer than this form one locus.
 pub const LOCUS_GAP: usize = 100_000;
@@ -264,7 +264,7 @@ fn holo_satellite(f: &FamilyFeatures) -> bool {
         && f.concentration <= 0.6
 }
 
-pub fn call(r: &Report, seqs: &[Sequence], is_chrom: &[bool], lineage: Option<&str>) -> Calls {
+pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&str>) -> Calls {
     let feats = features(r, is_chrom);
     let prior = lineage.and_then(prior_for);
     let best_f = feats.iter().filter(|f| f.excluded.is_none()).max_by(|a, b| a.score.total_cmp(&b.score));
@@ -331,9 +331,9 @@ pub fn call(r: &Report, seqs: &[Sequence], is_chrom: &[bool], lineage: Option<&s
 /// Which sequences are chromosomes: those whose FASTA description names a
 /// chromosome, if any does; otherwise those at least 2% of the longest
 /// (and 100 kb), or at least `min_len` when given.
-pub fn chromosomes(seqs: &[Sequence], descs: &[String], min_len: Option<usize>) -> Vec<bool> {
+pub fn chromosomes(seqs: &[SeqInfo], descs: &[String], min_len: Option<usize>) -> Vec<bool> {
     if let Some(m) = min_len {
-        return seqs.iter().map(|s| s.len() >= m).collect();
+        return seqs.iter().map(|s| s.len >= m).collect();
     }
     let named: Vec<bool> = descs
         .iter()
@@ -345,9 +345,9 @@ pub fn chromosomes(seqs: &[Sequence], descs: &[String], min_len: Option<usize>) 
     if named.iter().any(|&b| b) {
         return named;
     }
-    let longest = seqs.iter().map(|s| s.len()).max().unwrap_or(0);
+    let longest = seqs.iter().map(|s| s.len).max().unwrap_or(0);
     let m = (longest / 50).max(100_000);
-    seqs.iter().map(|s| s.len() >= m).collect()
+    seqs.iter().map(|s| s.len >= m).collect()
 }
 
 /// Predicted Hi-C centromeres at least this enriched make Hi-C informative.

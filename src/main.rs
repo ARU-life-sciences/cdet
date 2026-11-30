@@ -1,9 +1,10 @@
 mod caller;
+mod eval;
 mod hic;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use satin::{Params, Report, Sequence};
+use satin::{Engine, Params, Report, Sequence};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,36 @@ enum Cmd {
     Call(CallArgs),
     /// Find satellite (tandem-repeat) arrays: consensus, monomers, HORs, families
     Arrays(ArraysArgs),
+    /// Score arrays or centromere calls against truth intervals (BED6 + kind)
+    Eval(EvalArgs),
+}
+
+#[derive(Args)]
+struct EvalArgs {
+    /// Truth BED: chrom, start, end, name, score, strand, kind
+    #[arg(long)]
+    truth: PathBuf,
+    /// Truth kinds to score against, comma-separated (e.g. active_hor, array, cenh3)
+    #[arg(long, value_delimiter = ',')]
+    kinds: Vec<String>,
+    /// PREFIX.centromeres.tsv to score calls
+    #[arg(long)]
+    calls: Option<PathBuf>,
+    /// PREFIX.arrays.tsv to score arrays
+    #[arg(long)]
+    arrays: Option<PathBuf>,
+    /// Family to score arrays of ("auto": the one covering most truth)
+    #[arg(long, default_value = "auto")]
+    family: String,
+    /// Truth kinds counted as correct for array precision (default: --kinds)
+    #[arg(long, value_delimiter = ',')]
+    precision_kinds: Vec<String>,
+    /// A call this close (bp) to truth counts as within tolerance
+    #[arg(long, default_value_t = 1_000_000)]
+    tol: usize,
+    /// One line per truth interval or chromosome
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 #[derive(Args)]
@@ -38,6 +69,9 @@ struct CommonArgs {
     /// Threads (default: $LSB_DJOB_NUMPROC, else all cores)
     #[arg(short = 'j', long)]
     threads: Option<usize>,
+    /// Sequence held in memory at once (Mb); a longer chromosome is taken whole
+    #[arg(long, default_value_t = 500)]
+    batch_mb: usize,
     #[command(flatten)]
     engine: EngineArgs,
 }
@@ -109,19 +143,6 @@ fn threads(t: Option<usize>) -> usize {
         .max(1)
 }
 
-/// Reads every sequence as 2-bit codes, with its FASTA description.
-fn load(path: &Path, threads: usize) -> Result<(Vec<Sequence>, Vec<String>)> {
-    let mut r = mmft::open_with_threads(path, threads.clamp(1, 8))
-        .with_context(|| format!("opening {}", path.display()))?;
-    let (mut seqs, mut descs) = (Vec::new(), Vec::new());
-    while let Some(rec) = r.next()? {
-        let name = String::from_utf8_lossy(rec.id()).into_owned();
-        descs.push(rec.desc().map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default());
-        seqs.push(Sequence::from_ascii(name, &rec.bases()));
-    }
-    Ok((seqs, descs))
-}
-
 fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     let mut s = prefix.as_os_str().to_owned();
     s.push(suffix);
@@ -133,40 +154,63 @@ fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
     Ok(BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?))
 }
 
-/// Loads the assembly, finds arrays and writes the array outputs.
-fn run_arrays(a: &CommonArgs) -> Result<(Vec<Sequence>, Vec<String>, Report, Instant)> {
+/// Streams the assembly through the engine in batches of about
+/// `--batch-mb` Mb (only one batch of sequence in memory), then writes the
+/// array outputs. Returns the FASTA descriptions too.
+fn run_arrays(a: &CommonArgs) -> Result<(Vec<String>, Report, Instant)> {
     let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
     let p = a.engine.params();
     anyhow::ensure!((4..=13).contains(&p.k), "--k must be 4-13");
     let t0 = Instant::now();
-    let (seqs, descs) = load(&a.fasta, nt)?;
-    let total: usize = seqs.iter().map(|s| s.len()).sum();
-    eprintln!("cdet: read {} sequences, {} bp in {:.1}s", seqs.len(), total, t0.elapsed().as_secs_f64());
-    let r = satin::find_arrays(&seqs, &p);
+    let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8))
+        .with_context(|| format!("opening {}", a.fasta.display()))?;
+    let mut e = Engine::new(p);
+    let (mut batch, mut batch_bp, mut descs, mut total) = (Vec::new(), 0usize, Vec::new(), 0usize);
+    let limit = a.batch_mb.max(1) * 1_000_000;
+    while let Some(rec) = rd.next()? {
+        let name = String::from_utf8_lossy(rec.id()).into_owned();
+        descs.push(rec.desc().map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default());
+        let s = Sequence::from_lines(name, rec.seq, rec.seq_len());
+        batch_bp += s.len();
+        total += s.len();
+        batch.push(s);
+        if batch_bp >= limit {
+            e.push(&batch);
+            batch.clear();
+            batch_bp = 0;
+        }
+    }
+    if !batch.is_empty() {
+        e.push(&batch);
+    }
+    drop(batch);
+    let r = e.finish();
     let t = &r.timings;
+    eprintln!("cdet: {} sequences, {} bp", r.seqs.len(), total);
     eprintln!(
         "cdet: scan {:.1}s ({} regions, {} bp), arrays {:.1}s ({} rough), HOR {:.1}s, families {:.1}s",
         t.scan_s, t.regions, t.region_bp, t.arrays_s, t.rough, t.hor_s, t.families_s
     );
     let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
     eprintln!("cdet: {} arrays ({} bp), {} families", r.arrays.len(), arr_bp, r.families.len());
-    satin::report::write_arrays(&mut create(&a.out, ".arrays.tsv")?, &r, &seqs)?;
-    satin::report::write_families(&mut create(&a.out, ".families.tsv")?, &r, &seqs)?;
+    satin::report::write_arrays(&mut create(&a.out, ".arrays.tsv")?, &r)?;
+    satin::report::write_families(&mut create(&a.out, ".families.tsv")?, &r)?;
     if a.monomers {
-        satin::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r, &seqs)?;
+        satin::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r)?;
     }
-    Ok((seqs, descs, r, t0))
+    Ok((descs, r, t0))
 }
 
 fn arrays(a: &ArraysArgs) -> Result<()> {
-    let (_, _, _, t0) = run_arrays(&a.common)?;
+    let (_, _, t0) = run_arrays(&a.common)?;
     eprintln!("cdet: done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
 fn call(a: &CallArgs) -> Result<()> {
-    let (seqs, descs, r, t0) = run_arrays(&a.common)?;
+    let (descs, r, t0) = run_arrays(&a.common)?;
+    let seqs = r.seqs.clone();
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
     let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref());
     let out = &a.common.out;
@@ -248,7 +292,7 @@ fn call(a: &CallArgs) -> Result<()> {
                     w,
                     "{}\t{}\tcentromere\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{conf}\t{}\t{}\t{}\t{note}",
                     s.name,
-                    s.len(),
+                    s.len,
                     l.start,
                     l.end,
                     l.end - l.start,
@@ -268,7 +312,7 @@ fn call(a: &CallArgs) -> Result<()> {
                     w,
                     "{}\t{}\tcentromere\t{}\t{}\t{}\t0\t.\t.\t.\t.\t.\t{conf}\t{}\t0\t0\t{note}",
                     s.name,
-                    s.len(),
+                    s.len,
                     l.start,
                     l.end,
                     l.end - l.start,
@@ -277,7 +321,7 @@ fn call(a: &CallArgs) -> Result<()> {
             }
             None => {
                 let what = if c.class.starts_with("holocentric") { "holocentric" } else { "none" };
-                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{note}", s.name, s.len())?;
+                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{note}", s.name, s.len)?;
             }
         }
     }
@@ -336,5 +380,15 @@ fn main() -> Result<()> {
     match &cli.cmd {
         Cmd::Call(a) => call(a),
         Cmd::Arrays(a) => arrays(a),
+        Cmd::Eval(e) => {
+            anyhow::ensure!(e.calls.is_some() || e.arrays.is_some(), "give --calls and/or --arrays");
+            if let Some(a) = &e.arrays {
+                eval::arrays(&e.truth, a, &e.kinds, &e.family, &e.precision_kinds, e.verbose)?;
+            }
+            if let Some(c) = &e.calls {
+                eval::calls(&e.truth, c, &e.kinds, e.tol, e.verbose)?;
+            }
+            Ok(())
+        }
     }
 }

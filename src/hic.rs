@@ -15,7 +15,7 @@
 //!   contacts with the other chromosomes' current centromere bins.
 
 use anyhow::{Context, Result};
-use satin::Sequence;
+use satin::SeqInfo;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -65,14 +65,14 @@ fn nice_bin(genome: usize, target: usize) -> usize {
 }
 
 /// Bins the contacts of `cram` between chromosomes (`is_chrom`).
-pub fn load(cram: &Path, seqs: &[Sequence], is_chrom: &[bool], o: &HicOptions) -> Result<(Bins, HicStats)> {
-    let genome: usize = seqs.iter().zip(is_chrom).filter(|x| *x.1).map(|x| x.0.len()).sum();
+pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) -> Result<(Bins, HicStats)> {
+    let genome: usize = seqs.iter().zip(is_chrom).filter(|x| *x.1).map(|x| x.0.len).sum();
     let size = nice_bin(genome, o.target_bins);
     let mut chroms = Vec::new();
     let mut first = 0;
     for (i, s) in seqs.iter().enumerate() {
         if is_chrom[i] {
-            let nb = s.len().div_ceil(size);
+            let nb = s.len.div_ceil(size);
             chroms.push((i, first, nb));
             first += nb;
         }
@@ -98,7 +98,7 @@ pub fn load(cram: &Path, seqs: &[Sequence], is_chrom: &[bool], o: &HicOptions) -
     let mut fine_n = 0;
     for &(si, _, _) in &chroms {
         fine_first.push(fine_n);
-        fine_n += seqs[si].len().div_ceil(fine);
+        fine_n += seqs[si].len.div_ceil(fine);
     }
     let by_name_ci: HashMap<&str, usize> =
         chroms.iter().enumerate().map(|(ci, &(si, _, _))| (seqs[si].name.as_str(), ci)).collect();
@@ -139,7 +139,7 @@ pub fn load(cram: &Path, seqs: &[Sequence], is_chrom: &[bool], o: &HicOptions) -
         st.records, st.primary, st.paired, st.duplicates, st.low_mapq, o.min_mapq, st.pair_contacts, st.chimeric_contacts
     );
     let stats = HicStats { contacts: st.pair_contacts + st.chimeric_contacts, used, trans, summary };
-    let lens = chroms.iter().map(|&(si, _, _)| seqs[si].len()).collect();
+    let lens = chroms.iter().map(|&(si, _, _)| seqs[si].len).collect();
     Ok((Bins { size, chroms, n, m, chrom_of, fine, fine_first, fine_n, fine_pairs, lens }, stats))
 }
 
