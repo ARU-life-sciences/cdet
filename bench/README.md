@@ -39,7 +39,9 @@ The panel has no truth. It checks consistency:
 ## Files
 
 - `manifest.tsv`: `assembly`, `species`, `fasta` (absolute path), `truth_bed` (relative to this directory, or `-`),
-  `expected_class` (satellite / point / regional / holocentric / te / unknown), `source`, `notes`.
+  `expected_class` (satellite / point / regional / holocentric / te / mixed / unknown), `source`, `notes`. `te` marks
+  genomes without centromeric satellite (cdet's class `no satellite centromere`, or `hic (...)` with Hi-C); `mixed`
+  has both satellite and satellite-free centromeres.
 - `truth/*.bed`: BED6 + `kind`, no header: chrom, start (0-based), end, name, score 0, strand `.`, kind.
   Every chrom name exists in the manifest FASTA and every interval lies inside its sequence
   (checked by `scripts/build_truth.py`, which refuses to write otherwise).
@@ -61,12 +63,12 @@ Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/
 | `array` | centromeric satellite array as published | ddAraThal4.1 (CEN178), mo17_t2t (CentC) |
 | `active_hor` | live alpha-satellite HOR array (censat name `...H#L`, all members live) | chm13v2.0 |
 | `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*) | chm13v2.0 |
-| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, lpLuzSylv1.1 (re-called units) |
+| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1 and donkey_t2t (re-called) |
 | `point` | point centromere (CDEI-III) | sacCer_R64 |
 | `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
 | `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas) | drGeuUrba1.1, drAilAlti1.1 |
 
-For locus scoring use `active_hor` (CHM13), `array` (Arabidopsis), `cenh3` (Mo17, Candida), `point`, `regional`,
+For locus scoring use `active_hor` (CHM13), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey), `point`, `regional`,
 `cen_region`; for core scoring use `cenh3` (Mo17) and `core` (S. pombe).
 
 ## Per-set provenance and caveats
@@ -128,6 +130,55 @@ on Zenodo. The result: 220 units, 35.0 Mb (paper: 358, 66.0 Mb), median 92 kb (p
 tandem signal (the paper reports 232 Lusy1, 96 Lusy2 and 33 satellite-free units), so Lusy2 units are
 under-recalled. Treat this set as a lower bound on CENH3 occupancy, good for "is it holocentric and on which
 satellite" but not for unit-level recall. BAMs are kept under `luzula/` on Lustre for re-calling.
+
+**einkorn_TA299, einkorn_TA10622 (Triticum monococcum, TE centromeres).** Ahmed et al. 2023 Nature (PMC10447253),
+Supp Table 6 in the SI PDF (MOESM1, p. 30): one CENH3 ChIP-seq centromere per chromosome, with boundaries drawn by
+eye where CENH3 coverage rises and falls, at 100 kb resolution. Mb values are taken as 0-based window edges
+(start = Mb x 10^6). The FASTAs are the KAUST HiFi + Omni-C assemblies as deposited at NCBI in 2026
+(GCA_057428605.1 TA299_v1.1, GCA_057380995.1 TA10622_v1.1; the paper points to Dryad doi:10.5061/dryad.v41ns1rxj).
+NCBI holds the seven pseudomolecules and drops chrUn. Every chromosome length equals the last window end in Supp
+Table 7 (ChIP/input in 100 kb windows, two replicates), so the coordinates apply unchanged. chrNA_<acc> maps to CM
+accessions through the assembly reports. Checked against Supp Table 7: windows above 5x mean ChIP/input lie inside
+the intervals, except one stray window on each of three chromosomes. Runs of windows above 2x match the TA299 edges
+within 0-200 kb (chr5A start: 500 kb). They match the TA10622 edges within 0.1-0.6 Mb, except where the weaker
+TA10622 ChIP drops below 2x 1.5 Mb (CEN3A) and 0.8 Mb (CEN4A) before the published end. TA10622 CEN2A has the two
+small gaps (123 bp) that the paper reports; the other 13 are gap-free. `cdet arrays` finds 1-6% tandem repeat in each
+interval, the largest array 75 kb with 0.3-8 kb periods, which fits the paper's finding of no centromeric satellite
+(91-97% TE, mostly RLG_Cereba). The Dryad CENH3 set (doi:10.5061/dryad.0p2ngf24b) exists as stated: peak BEDs
+`CenH3_TA299_peaks.bed` and `CenH3_TA10622_peaks.bed` plus per-replicate BAMs. Dryad now needs an API token to
+download, so the published table was used. The 12 ChIP runs are also on ENA PRJEB61155 (20-30 Gbp each).
+
+**donkey_t2t (Equus asinus EquAss-T2T_v2, satellite-free and satellite centromeres).** RefSeq GCF_041296235.1
+(NC_ names; = GenBank GCA_041296235.2 plus the mitochondrion), the donkey haplotype of a mule assembled by the
+University of Kentucky. Li et al. 2026 Cell Genomics (doi:10.1016/j.xgen.2026.101307, PMC13477059) report, from
+CENP-A ChIP-seq of four donkeys, 16 satellite-free and 15 satellite centromeres. The paper describes 37cen on EAS2
+and EAS17, the only CENP-B-bound CENPB-sat array on EAS3, and SatC on most others; these data add EAS1 to 37cen. The paper gives no centromere coordinates (figures only).
+Its Table S4 and the UKY resources page give only satellite arrays. The truth is therefore a **re-call**:
+`donkey_cenpa/` on Lustre maps the CENP-A ChIP and input of the same four donkeys with `minimap2 -x sr`: A and B
+from PRJNA385275 (Nergadze et al. 2018), C and D from PRJNA1354467 (this paper). It keeps primary read-1 positions
+in 1 kb bins (no BAMs) and uses at most the first 8M pairs per run (all 14.5M for the donkey A ChIP).
+`call_domains.py` sets expected ChIP = input x (ChIP total / input total) in 10 kb bins at MAPQ >= 0, so that
+duplicated and satellite centromeres count. It first replaces single-bin artifacts (1 kb bins with > 1000 fragments
+and > 20x their +-10 kb median; GC-rich, ChIP-only) by the local median. The domain per chromosome and individual is
+the maximum-sum run of ChIP - 2 x expected. `merge_domains.py` calls a domain satellite-free when under 5% of it is
+UKY-annotated satellite (RepeatMasker BEDs for 37cen, CENPB-sat, 2PI, 2PI-telo, EC137, SatA-D). Otherwise it clips the
+domain to the arrays of its centromeric family. Genome-wide in donkey A, SatC is 7.6x, CENPB-sat 15x and 37cen 2.4x
+enriched over input, but SatA, SatB and 2PI-telo are not (1.0-1.15x), so the megabase SatA pericentromeres of the
+acrocentrics are excluded. Each BED row spans the domains of the individuals (all within 3 Mb of their median), and
+the name gives the status: `EAS<n>_satfree` or `EAS<n>_sat_<family>`. All four individuals agree on every
+chromosome. The 16 satellite-free centromeres are EAS4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 19, 27, 30 and X:
+the 16 whose CENP-A profiles the paper plots in Supp Figs 5 and 6 (Document S1; EAS8, 9, 16, 18 and 19 carry
+duplications). The main-text lists leave out EAS9. Read by eye from those figures' Mb axes, every satellite-free row
+matches the plotted domains, including donkey B's second peaks on EAS4 and EAS5 (29.2 and 55.95 Mb) and donkey D's
+34.2 Mb peak on EAS12.
+Satellite-free rows are 0.23-1.08 Mb, with fold enrichment 4-58 per individual. The exceptions are EAS12 (2.56 Mb,
+because donkey D's domain runs to 34.3 Mb; the paper reports two donkey D epialleles 2.5 Mb apart there) and EAS8
+(4.23 Mb, across its ~4 Mb duplication). Elsewhere domains move between individuals by up to a few hundred kb. Satellite rows are
+array-level (0.12-5.6 Mb; SatC 11, 37cen 3, CENPB-sat 1), because multi-mapping reads cannot place CENP-A within an
+array. Some unplaced contigs are enriched too, e.g. NW_027225519.1, 0.18 Mb at 53x. They are whole 420 bp-period
+satellite arrays, are not in the truth, and carry under a fifth of a chromosome domain's excess reads. Use the
+`satfree` rows for locus precision; `awk '$4 ~ /satfree/'` selects them. Per-individual domains and folds are in
+`truth_raw/donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv`.
 
 **Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
 (holocentric Lepidoptera); Juncus effusus lpJunEffu1.1 (monocentric,

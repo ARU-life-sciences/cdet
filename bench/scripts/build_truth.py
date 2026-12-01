@@ -146,3 +146,22 @@ for i, line in enumerate(open(RAW / "luzula_cenh3_units_recalled_lpLuzSylv1.1.be
     c, s, e = line.split("\t")[:3]
     rows.append((c, int(s), int(e), f"cenh3_unit_{i}", "cenh3"))
 write("lpLuzSylv1.1", rows, Path(str(fa) + ".fai"))
+
+# --- Einkorn TA299 / TA10622: CENH3 centromeres (Ahmed et al. 2023 Nature, Supp Table 6, in the SI PDF) --------
+# Boundaries in Mb at 100 kb resolution on the authors' assemblies, = NCBI GCA_057428605.1 / GCA_057380995.1
+# (all chromosome lengths equal the window ends of Supp Table 7). chrNA_<acc> -> CM accession via assembly report.
+t6 = pd.read_csv(RAW / "ahmed2023_einkorn_supp_table6_cenh3_centromeres.tsv", sep="\t")
+for acc in ("TA299", "TA10622"):
+    rep = [l.rstrip("\n").split("\t") for l in open(ASM / f"einkorn_{acc}.assembly_report.txt") if not l.startswith("#")]
+    ek_map = {r[0]: r[4] for r in rep}
+    rows = [(ek_map[f"{r.chromosome}_{acc}"], round(r.start_mb * 1e6), round(r.end_mb * 1e6), f"CEN{r.chromosome[3:]}", "cenh3")
+            for r in t6[t6.accession == acc].itertuples()]
+    write(f"einkorn_{acc}", rows, ASM / f"einkorn_{acc}.fa.gz.fai")
+
+# --- Donkey EquAss-T2T_v2 (RefSeq GCF_041296235.1): CENP-A domains RE-CALLED from SRA ChIP/input reads --------
+# Li et al. 2026 Cell Genomics give no centromere coordinates. donkey_cenpa/ on Lustre (map_cenpa.sh, call_domains.py)
+# maps the CENP-A ChIP and input of donkeys A-D (PRJNA385275, PRJNA1354467) with minimap2 -x sr; one domain per
+# chromosome and individual; the row spans the individuals' domains. Name = EAS<n>_<satfree|sat_FAMILY>.
+dk = pd.read_csv(RAW / "donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv", sep="\t")
+rows = [(r.chrom, int(r.start), int(r.end), r.name, "cenh3") for r in dk.itertuples()]
+write("donkey_t2t", rows, ASM / "donkey_t2t.fa.gz.fai")
