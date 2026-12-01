@@ -486,6 +486,31 @@ pub struct HicResult {
     pub predicted_enrichment: f64,
     /// chromosome-end bins against each other (telomere clustering)
     pub end_enrichment: f64,
+    /// Partner agreement, independent of the search: per chromosome the
+    /// interior locus (start, end bp) most of its partner chromosomes' best
+    /// trans contacts point to, the share of partners that do, and a Monte
+    /// Carlo p-value against partners pointing anywhere.
+    pub agreement: Vec<Option<(usize, usize, f64, f64)>>,
+    /// chromosomes with significant agreement (p < 0.01), of those tested
+    pub agreeing: (usize, usize),
+    /// of the agreeing chromosomes, how many agree next to the excluded ends
+    /// (telomere-driven rather than centromeric clustering)
+    pub agreeing_at_ends: usize,
+    /// Out-of-sample clustering (see [`held_out`]): mean and spread over
+    /// random splits of the O/E among loci chosen without their own
+    /// contacts, the same for random interior bins (the baseline from
+    /// compartments), and the share of chosen loci next to chromosome ends.
+    pub held_out: HeldOut,
+}
+
+/// Result of [`held_out`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeldOut {
+    pub enrichment: f64,
+    pub sd: f64,
+    pub random: f64,
+    pub at_ends: f64,
+    pub splits: usize,
 }
 
 /// Trans coverage per bin and its total.
@@ -727,11 +752,245 @@ pub fn analyse(b: &Bins, calls: &[Option<(usize, usize)>]) -> HicResult {
         eo += o;
         ee += e;
     }
+    let (agreement, agreeing, agreeing_at_ends) = partner_agreement(b, &t, tot, &ok, &end_bins);
+    let held_out = held_out(b, &t, tot, &ok, &near, &end_bins);
     HicResult {
         bin: b.size,
         per_chrom: per,
         call_enrichment,
         predicted_enrichment: if pe > 0.0 { po / pe } else { 0.0 },
         end_enrichment: if ee > 0.0 { eo / ee } else { 0.0 },
+        agreement,
+        agreeing,
+        agreeing_at_ends,
+        held_out,
     }
+}
+
+/// Out-of-sample test of centromere clustering. Chromosomes are split at
+/// random into halves A and B; loci are found in A from A's contacts only
+/// (the same iterative search), each B chromosome's locus is the bin most
+/// enriched for contacts with A's loci, and the score is the O/E among B's
+/// loci -- contacts no step used to choose them. Clustering centromeres
+/// carry over to these unseen contacts; the best of many bins chosen by
+/// noise, a translocation or one hotspot does not. Compartments raise any
+/// selection a little, so the same is measured for random interior bins.
+#[allow(clippy::type_complexity)]
+fn held_out(
+    b: &Bins,
+    t: &[f64],
+    tot: f64,
+    ok: &dyn Fn(usize) -> bool,
+    near: &dyn Fn(usize, usize) -> Vec<usize>,
+    end_bins: &dyn Fn(usize) -> usize,
+) -> HeldOut {
+    let nc = b.chroms.len();
+    if nc < 4 {
+        return HeldOut::default();
+    }
+    let usable: Vec<Vec<usize>> = (0..nc)
+        .map(|ci| {
+            let (_, f, nb) = b.chroms[ci];
+            (f..f + nb).filter(|&a| ok(a)).collect()
+        })
+        .collect();
+    let pooled = |mine: &[usize], others: &[usize]| -> f64 {
+        let (o, e) = obs_exp(b, t, tot, mine, others);
+        if e > 0.0 { o / e } else { 0.0 }
+    };
+    // among a set of (chromosome, bin): O/E of each against the others, pooled
+    let mutual = |set: &[(usize, usize)]| -> f64 {
+        let (mut o, mut e) = (0f64, 0f64);
+        for (k, &(ci, a)) in set.iter().enumerate() {
+            let others: Vec<usize> =
+                set.iter().enumerate().filter(|(j, _)| *j != k).flat_map(|(_, &(cj, x))| near(cj, x)).collect();
+            let (oo, ee) = obs_exp(b, t, tot, &near(ci, a), &others);
+            o += oo;
+            e += ee;
+        }
+        if e > 0.0 { o / e } else { 0.0 }
+    };
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let (mut scores, mut randoms, mut ends, mut chosen) = (Vec::new(), Vec::new(), 0usize, 0usize);
+    for _ in 0..20 {
+        let mut order: Vec<usize> = (0..nc).filter(|&ci| !usable[ci].is_empty()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, (next() % (i as u64 + 1)) as usize);
+        }
+        let (a, bset) = order.split_at(order.len() / 2);
+        if a.len() < 2 || bset.len() < 2 {
+            continue;
+        }
+        // search within A only
+        let mut pa: Vec<usize> = a
+            .iter()
+            .map(|&ci| {
+                let others: Vec<usize> = a.iter().filter(|&&cj| cj != ci).flat_map(|&cj| usable[cj].iter().copied()).collect();
+                *usable[ci].iter().max_by(|&&x, &&y| pooled(&near(ci, x), &others).total_cmp(&pooled(&near(ci, y), &others))).expect("usable")
+            })
+            .collect();
+        for _ in 0..10 {
+            let mut changed = false;
+            for (k, &ci) in a.iter().enumerate() {
+                let partners: Vec<usize> =
+                    a.iter().enumerate().filter(|(j, _)| *j != k).flat_map(|(j, &cj)| near(cj, pa[j])).collect();
+                let best = *usable[ci]
+                    .iter()
+                    .max_by(|&&x, &&y| pooled(&near(ci, x), &partners).total_cmp(&pooled(&near(ci, y), &partners)))
+                    .expect("usable");
+                if best != pa[k] {
+                    pa[k] = best;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let anchors: Vec<usize> = a.iter().zip(&pa).flat_map(|(&ci, &x)| near(ci, x)).collect();
+        // B's loci from contacts with A's loci alone
+        let pb: Vec<(usize, usize)> = bset
+            .iter()
+            .map(|&ci| {
+                let x = *usable[ci]
+                    .iter()
+                    .max_by(|&&x, &&y| pooled(&near(ci, x), &anchors).total_cmp(&pooled(&near(ci, y), &anchors)))
+                    .expect("usable");
+                (ci, x)
+            })
+            .collect();
+        for &(ci, x) in &pb {
+            let (_, f, nb) = b.chroms[ci];
+            let (i, e) = (x - f, end_bins(ci));
+            chosen += 1;
+            if i < e + 2 || i + e + 2 >= nb {
+                ends += 1;
+            }
+        }
+        scores.push(mutual(&pb));
+        let rb: Vec<(usize, usize)> =
+            bset.iter().map(|&ci| (ci, usable[ci][(next() % usable[ci].len() as u64) as usize])).collect();
+        randoms.push(mutual(&rb));
+    }
+    if scores.is_empty() {
+        return HeldOut::default();
+    }
+    let n = scores.len() as f64;
+    let mean = scores.iter().sum::<f64>() / n;
+    let sd = (scores.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
+    HeldOut {
+        enrichment: mean,
+        sd,
+        random: randoms.iter().sum::<f64>() / randoms.len() as f64,
+        at_ends: ends as f64 / chosen.max(1) as f64,
+        splits: scores.len(),
+    }
+}
+
+/// For every pair of chromosomes, the interior bin pair with the strongest
+/// trans enrichment (3x3 bins pooled, at least 3 contacts expected); per
+/// chromosome, the locus its partners' best pairs agree on (within one
+/// bin) and a p-value for that much agreement if they pointed at random
+/// usable bins. Centromere clustering makes partners agree on one interior
+/// locus; compartments scatter them; telomere clustering piles them next
+/// to the (excluded) ends. No search, so no selection bias from one.
+#[allow(clippy::type_complexity)]
+fn partner_agreement(
+    b: &Bins,
+    t: &[f64],
+    tot: f64,
+    ok: &dyn Fn(usize) -> bool,
+    end_bins: &dyn Fn(usize) -> usize,
+) -> (Vec<Option<(usize, usize, f64, f64)>>, (usize, usize), usize) {
+    let nc = b.chroms.len();
+    let mut points: Vec<Vec<usize>> = vec![Vec::new(); nc];
+    let win = |ci: usize, i: usize| -> std::ops::RangeInclusive<usize> {
+        let (_, f, nb) = b.chroms[ci];
+        f + i.saturating_sub(1)..=f + (i + 1).min(nb - 1)
+    };
+    for ci in 0..nc {
+        for cj in ci + 1..nc {
+            let (_, fi, ni) = b.chroms[ci];
+            let (_, fj, nj) = b.chroms[cj];
+            let mut best: Option<(f64, usize, usize)> = None;
+            for i in 0..ni {
+                if !ok(fi + i) {
+                    continue;
+                }
+                let ti: f64 = win(ci, i).map(|x| t[x]).sum();
+                for j in 0..nj {
+                    if !ok(fj + j) {
+                        continue;
+                    }
+                    let tj: f64 = win(cj, j).map(|y| t[y]).sum();
+                    let e = ti * tj / tot.max(1.0);
+                    if e < 3.0 {
+                        continue;
+                    }
+                    let o: f64 = win(ci, i).flat_map(|x| win(cj, j).map(move |y| (x, y))).map(|(x, y)| b.at(x, y) as f64).sum();
+                    let r = o / e;
+                    if best.is_none_or(|bb| r > bb.0) {
+                        best = Some((r, i, j));
+                    }
+                }
+            }
+            if let Some((_, i, j)) = best {
+                points[ci].push(i);
+                points[cj].push(j);
+            }
+        }
+    }
+    // the most-supported locus: (bin, partners within one bin)
+    let mode = |p: &[usize]| -> (usize, usize) {
+        let hi = p.iter().copied().max().unwrap_or(0);
+        (0..=hi).map(|m| (m, p.iter().filter(|&&x| x.abs_diff(m) <= 1).count())).max_by_key(|x| x.1).unwrap_or((0, 0))
+    };
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut out = Vec::with_capacity(nc);
+    let (mut agree, mut tested, mut at_ends) = (0, 0, 0);
+    for ci in 0..nc {
+        let (_, f, nb) = b.chroms[ci];
+        let usable: Vec<usize> = (0..nb).filter(|&i| ok(f + i)).collect();
+        let p = &points[ci];
+        if p.len() < 4 || usable.len() < 8 {
+            out.push(None);
+            continue;
+        }
+        tested += 1;
+        let (m, k) = mode(p);
+        // null: each partner points at a random usable bin
+        let draws = 1000;
+        let mut ge = 0;
+        let mut sim = vec![0usize; p.len()];
+        for _ in 0..draws {
+            for x in sim.iter_mut() {
+                *x = usable[(next() % usable.len() as u64) as usize];
+            }
+            if mode(&sim).1 >= k {
+                ge += 1;
+            }
+        }
+        let pv = (1 + ge) as f64 / (1 + draws) as f64;
+        if pv < 0.01 {
+            agree += 1;
+            let e = end_bins(ci);
+            if m < e + 2 || m + e + 2 >= nb {
+                at_ends += 1;
+            }
+        }
+        out.push(Some((m * b.size, (m + 1) * b.size, k as f64 / p.len() as f64, pv)));
+    }
+    (out, (agree, tested), at_ends)
 }

@@ -41,7 +41,8 @@ cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone librar
 3. **Hi-C** (optional): centromeres cluster in many nuclei, so they contact each other across chromosomes.
    - Contacts are binned, and each satellite call gets an observed/expected trans enrichment.
    - An iterative search finds, per chromosome, the bin most enriched for contacts with the other chromosomes' candidates. Chromosome ends are excluded, because telomeres cluster too. The search runs from two starts and keeps the more enriched solution, then refines at about a tenth of the bin size.
-   - If that enrichment is at least 2, Hi-C confirms or switches satellite calls, and calls centromeres where no satellite does.
+   - Whether Hi-C is informative is decided out of sample, so the search's own selection bias cannot pass for clustering. Chromosomes are split at random into halves (20 times). Loci found in one half from that half's contacts choose the other half's loci, and the score is the enrichment among the other half's loci, from contacts no step used. Hi-C counts if this beats random interior bins by at least 0.3, and if under 35% of the loci sit next to chromosome ends (telomere clustering). On the ToL panel, holocentric genomes score -0.03 to 0.06, and genomes with known clustering 0.4 to 5.8.
+   - If informative, Hi-C confirms or switches satellite calls, and calls centromeres where no satellite does.
    - Raw pairs (`--hic-reads`) are placed by unique 21-mer minimizers of each mate's first 100 bp, with no alignment, about 2 µs per read. Exact duplicate pairs are skipped.
 
 ## Outputs (`-o PREFIX`)
@@ -49,7 +50,7 @@ cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone librar
 | File | Content |
 |---|---|
 | `PREFIX.centromeres.tsv` | One row per chromosome: `call` (centromere / none / holocentric), start, end, satellite bp, family, period, HOR monomers and unit length, identity, `confidence` (high / medium / low), `source` (satellite / satellite+hic / hic), alternative loci, note |
-| `PREFIX.genome.tsv` | Genome class and confidence, prior, chromosomes called, centromeric families, Hi-C enrichments (`hic_satellite_call_enrichment`, `hic_predicted_enrichment`, `hic_end_enrichment`, `hic_informative`), then the family scores |
+| `PREFIX.genome.tsv` | Genome class and confidence, prior, chromosomes called, centromeric families, Hi-C enrichments (`hic_satellite_call_enrichment`, `hic_predicted_enrichment`, `hic_end_enrichment`, `hic_held_out_enrichment` with its random baseline and share of loci at ends, `hic_informative` with the reason), then the family scores |
 | `PREFIX.arrays.tsv` | One row per tandem array (0-based, half-open): family, strand, period, copies, identity, HOR multiplicity / unit / fraction / copy identity, GC, monomer consensus in its family's orientation |
 | `PREFIX.families.tsv` | One row per satellite family: consensus length, arrays, total bp, sequences, largest array, identity, HOR arrays, consensus |
 | `PREFIX.hic.tsv` | With Hi-C: per chromosome the satellite call and its enrichment, the Hi-C-only call and its enrichment, their distance and whether they agree |

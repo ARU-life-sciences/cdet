@@ -294,14 +294,28 @@ fn call(a: &CallArgs) -> Result<()> {
         hic_lines.push(format!("hic_satellite_call_enrichment\t{ce}"));
         hic_lines.push(format!("hic_predicted_enrichment\t{:.2}", hr.predicted_enrichment));
         hic_lines.push(format!("hic_end_enrichment\t{:.2}", hr.end_enrichment));
-        let informative = hr.predicted_enrichment >= caller::HIC_INFORMATIVE;
-        hic_lines.push(format!("hic_informative\t{}", if informative { "yes" } else { "no" }));
+        let (informative, why) = caller::hic_informative(hr.predicted_enrichment, &hr.held_out);
+        hic_lines.push(format!("hic_informative\t{} ({why})", if informative { "yes" } else { "no" }));
+        let (agree, tested) = hr.agreeing;
+        hic_lines.push(format!("hic_partner_agreement\t{agree}/{tested} chromosomes ({} next to ends)", hr.agreeing_at_ends));
+        let shares: Vec<f64> = hr.agreement.iter().flatten().map(|a| a.2).collect();
+        let mut sorted = shares.clone();
+        sorted.sort_by(f64::total_cmp);
+        let med = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        hic_lines.push(format!("hic_partner_agreement_median\t{med:.2}"));
+        let h = hr.held_out;
+        hic_lines.push(format!(
+            "hic_held_out_enrichment\t{:.2} (sd {:.2}, {} splits; random interior bins {:.2}; {:.0}% of loci next to ends)",
+            h.enrichment, h.sd, h.splits, h.random, 100.0 * h.at_ends
+        ));
         eprintln!(
-            "cdet: Hi-C bin {} bp; satellite calls trans O/E {ce}; Hi-C-only centromeres O/E {:.2}; chromosome ends O/E {:.2}",
-            hr.bin, hr.predicted_enrichment, hr.end_enrichment
+            "cdet: Hi-C bin {} bp; satellite calls trans O/E {ce}; Hi-C-only centromeres O/E {:.2}; chromosome ends O/E {:.2}; partners agree on one locus for {}/{} chromosomes ({} at ends); held-out O/E {:.2} (random {:.2}, {:.0}% at ends)",
+            hr.bin, hr.predicted_enrichment, hr.end_enrichment, hr.agreeing.0, hr.agreeing.1, hr.agreeing_at_ends,
+            hr.held_out.enrichment, hr.held_out.random, 100.0 * hr.held_out.at_ends
         );
         let pred: Vec<Option<(usize, usize, f64)>> = hr.per_chrom.iter().map(|h| h.predicted).collect();
-        caller::integrate_hic(&mut c, &pred, hr.predicted_enrichment, tol);
+        eprintln!("cdet: Hi-C informative: {} ({why})", if informative { "yes" } else { "no" });
+        caller::integrate_hic(&mut c, &pred, informative, tol);
     }
 
     let mut w = create(out, ".centromeres.tsv")?;

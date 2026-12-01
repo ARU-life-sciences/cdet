@@ -350,15 +350,42 @@ pub fn chromosomes(seqs: &[SeqInfo], descs: &[String], min_len: Option<usize>) -
     seqs.iter().map(|s| s.len >= m).collect()
 }
 
-/// Predicted Hi-C centromeres at least this enriched make Hi-C informative.
+/// Per-locus enrichment for a Hi-C call to reach medium confidence, and
+/// the genome-wide rule when the held-out test cannot run (fewer than four
+/// chromosomes).
 pub const HIC_INFORMATIVE: f64 = 2.0;
+
+/// Held-out clustering above random interior bins needed for Hi-C to be
+/// informative. On a 26-genome ToL panel, holocentric genomes scored
+/// -0.03 to 0.06 and genomes with known clustering 0.4 to 5.8.
+pub const HIC_HELD_OUT_EXCESS: f64 = 0.3;
+
+/// Above this share of held-out loci next to chromosome ends, clustering is
+/// taken to come from telomeres rather than centromeres (two ducks: 36-42%).
+pub const HIC_MAX_AT_ENDS: f64 = 0.35;
+
+/// Whether Hi-C clustering points at centromeres, and why.
+pub fn hic_informative(predicted: f64, held: &crate::hic::HeldOut) -> (bool, String) {
+    if held.splits == 0 {
+        let ok = predicted >= HIC_INFORMATIVE;
+        return (ok, format!("held-out test not run (under 4 chromosomes); search O/E {predicted:.2}"));
+    }
+    let excess = held.enrichment - held.random;
+    if excess < HIC_HELD_OUT_EXCESS {
+        (false, format!("no clustering out of sample (excess {excess:.2})"))
+    } else if held.at_ends >= HIC_MAX_AT_ENDS {
+        (false, format!("clustering next to chromosome ends ({:.0}% of loci): telomeres", 100.0 * held.at_ends))
+    } else {
+        (true, format!("clustering out of sample (excess {excess:.2})"))
+    }
+}
 
 /// Folds Hi-C evidence into the calls. `pred[i]`: Hi-C-only centromere
 /// (start, end, O/E) for chromosome i (in `c.chroms` order); `tol`: how far
 /// (bp) a call may sit from the Hi-C peak and still agree (array cores map
 /// poorly, so the peak sits on their flanks).
-pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], overall: f64, tol: usize) {
-    if overall < HIC_INFORMATIVE || c.class.starts_with("holocentric") {
+pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], informative: bool, tol: usize) {
+    if !informative || c.class.starts_with("holocentric") {
         return;
     }
     let dist = |l: &Locus, s: usize, e: usize| -> usize {
