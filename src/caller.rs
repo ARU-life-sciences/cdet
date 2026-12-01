@@ -471,14 +471,18 @@ pub fn integrate_repeats(c: &mut Calls, peaks: &[Vec<crate::repeats::Peak>], inf
             continue;
         };
         let cands: Vec<Locus> = ps.iter().map(|p| Locus { seq: cc.seq, start: p.start, end: p.end, sat_bp: 0, arrays: Vec::new() }).collect();
-        let ratio = p.weight / p.second.max(1e-9);
+        let ratio = if p.second > 0.0 { p.weight / p.second } else { f64::INFINITY };
         cc.locus = Some(cands[0].clone());
         cc.alternatives = cands.len() - 1;
         cc.second_bp = 0;
         cc.candidates = cands;
         cc.confidence = Some(if ratio >= 3.0 { Confidence::Medium } else { Confidence::Low });
         cc.source = "repeats";
-        cc.note = format!("repeat peak {ratio:.1}x the next on the chromosome; {} concentrated k-mers", p.kmers);
+        cc.note = if ratio.is_finite() {
+            format!("repeat peak {ratio:.1}x the next on the chromosome; {} concentrated k-mers", p.kmers)
+        } else {
+            format!("the only repeat peak on the chromosome; {} concentrated k-mers", p.kmers)
+        };
         used += 1;
     }
     if repeats_win && used > 0 {

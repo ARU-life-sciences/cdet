@@ -626,7 +626,7 @@ fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
                 p.end,
                 p.weight,
                 p.second,
-                p.weight / p.second.max(1e-9),
+                if p.second > 0.0 { p.weight / p.second } else { f64::INFINITY },
                 p.kmers
             )?,
             None => writeln!(w, "{}\t-\t-\t0\t0\t0\t0", seqs[s].name)?,
