@@ -9,6 +9,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Fast centromere detection for eukaryotic genome assemblies"
 license = "MIT"
+include = ["/src", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
 keywords = ["centromere", "genomics", "satellite", "hi-c", "bioinformatics"]
 categories = ["science", "command-line-utilities"]
 readme = "README.md"
