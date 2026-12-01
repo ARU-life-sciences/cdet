@@ -5,7 +5,7 @@ mod hic;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use satin::{Engine, Params, Report, Sequence};
+use mmsat::{Engine, Params, Report, Sequence};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -94,29 +94,23 @@ struct CallArgs {
     /// descriptions naming a chromosome, else >= 2% of the longest)
     #[arg(long)]
     min_chrom: Option<usize>,
-    /// Hi-C alignments (CRAM 3.0, sequence names as in the assembly): writes PREFIX.hic.tsv
+    /// Hi-C alignments (CRAM 3.0/3.1, sequence names as in the assembly): writes PREFIX.hic.tsv
     #[arg(long)]
     hic: Option<PathBuf>,
     /// Minimum MAPQ for Hi-C contacts
     #[arg(long, default_value_t = 10)]
     hic_mapq: u8,
-    /// Raw Hi-C read pairs (unaligned CRAM, mates adjacent), mapped here with
-    /// rammap; instead of --hic
+    /// Raw Hi-C read pairs (unaligned CRAM, mates adjacent), placed here by
+    /// unique minimizers; instead of --hic
     /// (several files, comma-separated, go into one map)
     #[arg(long, conflicts_with = "hic", value_delimiter = ',')]
     hic_reads: Vec<PathBuf>,
-    /// With --hic-reads: read placement, "kmer" (unique minimizers, fast) or "rammap"
-    #[arg(long, default_value = "kmer")]
-    hic_mapper: String,
     /// With --hic-reads: stop after this many read pairs (0: all)
     #[arg(long, default_value_t = 0)]
     hic_pairs: u64,
     /// With --hic-reads: place the first this many bases (5' end) of each mate
     #[arg(long, default_value_t = 100)]
     hic_trim: usize,
-    /// With --hic-reads --hic-mapper rammap: ignore minimizers with more hits than this
-    #[arg(long, default_value_t = 50)]
-    hic_max_occ: usize,
     /// With --hic-reads: keep duplicate read pairs (default: skip pairs whose
     /// first 32 bases on both mates were seen before)
     #[arg(long)]
@@ -216,10 +210,10 @@ fn run_arrays(a: &CommonArgs) -> Result<(Vec<String>, Report, Instant)> {
     );
     let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
     eprintln!("cdet: {} arrays ({} bp), {} families", r.arrays.len(), arr_bp, r.families.len());
-    satin::report::write_arrays(&mut create(&a.out, ".arrays.tsv")?, &r)?;
-    satin::report::write_families(&mut create(&a.out, ".families.tsv")?, &r)?;
+    mmsat::report::write_arrays(&mut create(&a.out, ".arrays.tsv")?, &r)?;
+    mmsat::report::write_families(&mut create(&a.out, ".families.tsv")?, &r)?;
     if a.monomers {
-        satin::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r)?;
+        mmsat::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r)?;
     }
     Ok((descs, r, t0))
 }
@@ -252,14 +246,8 @@ fn call(a: &CallArgs) -> Result<()> {
                 &is_chrom,
                 &ho,
                 &hic::RawOptions {
-                    mapper: match a.hic_mapper.as_str() {
-                        "kmer" => hic::Mapper::Kmer,
-                        "rammap" => hic::Mapper::Rammap,
-                        m => anyhow::bail!("--hic-mapper must be kmer or rammap, not {m}"),
-                    },
                     max_pairs: a.hic_pairs,
                     trim: a.hic_trim,
-                    max_occ: a.hic_max_occ,
                     k: 21,
                     w: 20,
                     dedup: !a.hic_keep_dup,

@@ -1,7 +1,40 @@
 # cdet benchmark data
 
-Built 2026-11-30. `manifest.tsv` lists every benchmark assembly; `truth/<assembly>.bed` holds known centromere
-intervals for the ones that have them; `comparators.tsv` has TRASH and FasTAN timings.
+Built 2026-11-30.
+- `manifest.tsv` lists every benchmark assembly.
+- `truth/<assembly>.bed` holds known centromere intervals for the assemblies that have them.
+- `comparators.tsv` has timings for TRASH, TRASH_2, FasTAN and cdet.
+- `panel/` holds a 26-genome Tree of Life panel run without truth.
+
+## Scoring
+
+```sh
+cdet eval --truth truth/chm13v2.0.bed --kinds active_hor --arrays OUT.arrays.tsv \
+          --precision-kinds active_hor,censat_hor,censat_dhor,censat_mon
+cdet eval --truth truth/ddAraThal4.1.bed --kinds array --calls OUT.centromeres.tsv
+cdet eval --truth truth/drGeuUrba1.1.bed --kinds cen_region --calls OUT.centromeres.tsv --tol 400000
+```
+
+- **Arrays:** bp recall of truth intervals by the best-matching family, the share of that family's bp inside truth (precision), and the share flagged HOR.
+- **Calls:** chromosomes whose call overlaps truth, those within `--tol`, and mean bp Jaccard. `-v` gives one line per interval or chromosome.
+
+`scripts/` has the earlier Python versions (`score_arrays.py`, `score_calls.py`). It also has `family_features.py`, the per-family features used to design the caller.
+
+## ToL panel (`panel/`)
+
+`panel.tsv` lists 26 chromosome-level ToL assemblies with Hi-C, one or two per group across 17 groups: mammals, birds, fish, a lizard, insect orders, molluscs, an annelid, a spider, a cnidarian, plants and a fungus. Each row gives the assembly FASTA, the aligned Hi-C CRAM and the lineage.
+
+| File | Run |
+|---|---|
+| `results_aligned.tsv` | `cdet call --hic <aligned CRAM> --lineage …` |
+| `results_raw.tsv` | `cdet call --hic-reads <raw CRAMs> --lineage …` |
+
+Both summaries are written by `scripts/panel_summary.py PANEL OUT_DIR`. Per-genome outputs are under `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/panel/`.
+
+The panel has no truth. It checks consistency:
+- classes;
+- Hi-C agreement with satellite calls;
+- that holocentric genomes show no centromere clustering.
 
 ## Files
 

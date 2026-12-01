@@ -18,7 +18,7 @@
 //! microsatellite (< 10 bp) families never count. An optional lineage prior
 //! (built-in clade table) overrides the evidence for holocentric clades.
 
-use satin::{Array, Report, SeqInfo};
+use mmsat::{Array, Report, SeqInfo};
 
 /// Arrays of one family on one sequence closer than this form one locus.
 pub const LOCUS_GAP: usize = 100_000;
@@ -158,8 +158,8 @@ fn telomeric(cons: &[u8]) -> bool {
     if cons.is_empty() {
         return false;
     }
-    let text = satin::seq::decode(cons).into_bytes();
-    let rc = satin::seq::decode(&satin::seq::revcomp(cons)).into_bytes();
+    let text = mmsat::seq::decode(cons).into_bytes();
+    let rc = mmsat::seq::decode(&mmsat::seq::revcomp(cons)).into_bytes();
     MOTIFS.iter().any(|m| {
         let unit: Vec<u8> = m.iter().copied().cycle().take(m.len() * 4).collect();
         let k = 5.min(m.len());
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn telomere_families() {
-        let enc = satin::seq::encode;
+        let enc = mmsat::seq::encode;
         assert!(telomeric(&enc(b"TTTAGGG")));
         assert!(telomeric(&enc(b"CCCTAACCCTAA")));
         assert!(telomeric(&enc(b"TTAGGTTAGGTTAGG")));

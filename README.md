@@ -1,21 +1,92 @@
 # cdet
 
-Fast centromere detection for eukaryotic genome assemblies, in Rust.
+Fast centromere detection for eukaryotic genome assemblies, in pure Rust.
 
-The workspace has two crates:
+For each chromosome, cdet reports where the centromere is, how big it is and what it is made of. It covers satellite arrays (monomer, period, higher-order repeats, homogeneity) and, given Hi-C, centromeres found from nuclear clustering alone, such as transposon-based ones. It also classifies the genome: satellite, Hi-C-only, holocentric, or no satellite centromere.
 
-- `satin/`: a standalone library that finds satellite (tandem-repeat) arrays and describes their structure: monomer consensus, period, per-copy identity, higher-order repeats (HORs) and families across sequences. It depends only on rayon and takes sequences as bytes.
-- `cdet` (this directory): the command-line tool. It reads FASTA with mmft, CRAM with [mmst](../mmst), and adds the centromere caller and Hi-C evidence.
-
-```
-cdet arrays ASM.fa.gz -o PREFIX [--monomers]   # PREFIX.arrays.tsv, PREFIX.families.tsv
-cdet call   ASM.fa.gz -o PREFIX [--lineage 'Insecta;Lepidoptera']
-                                               # adds PREFIX.centromeres.tsv, PREFIX.genome.tsv
-cdet call   ASM.fa.gz -o PREFIX --hic ALIGNED.cram        # Hi-C evidence from aligned reads
-cdet call   ASM.fa.gz -o PREFIX --hic-reads RAW.cram      # or from raw read pairs, placed here
-cdet eval   --truth T.bed --kinds array --calls PREFIX.centromeres.tsv [--arrays PREFIX.arrays.tsv]
+```sh
+cdet call ASM.fa.gz -o out/ASM                                  # sequence only
+cdet call ASM.fa.gz -o out/ASM --hic ALIGNED.cram               # + Hi-C from aligned reads
+cdet call ASM.fa.gz -o out/ASM --hic-reads RAW1.cram,RAW2.cram  # + Hi-C from raw read pairs
+cdet call ASM.fa.gz -o out/ASM --lineage 'Insecta;Lepidoptera'  # + clade prior
+cdet arrays ASM.fa.gz -o out/ASM [--monomers]                   # satellite arrays only
+cdet eval --truth T.bed --kinds array --calls out/ASM.centromeres.tsv
 ```
 
-Hi-C evidence comes from centromere clustering: trans contacts between centromeres. It checks the satellite calls and calls centromeres where no satellite does (TE-based centromeres). `--hic-reads` takes raw, unaligned read pairs (for example the Tree of Life `genomic_data/<specimen>/hic-arima2/*.cram`). Each mate's first 100 bases are placed by looking up the assembly's unique 21-mer minimizers (`src/place.rs`), with no alignment. That runs at about 3.5 million pairs a second on 24 threads, so a whole library takes two to three minutes. `--hic-mapper rammap` uses rammap's short-read chaining instead, which is about 50 times slower.
+FASTA may be plain, gzip, BGZF or zstd. Threads default to `$LSB_DJOB_NUMPROC`, else all cores (`-j`). `cdet <command> -h` lists every option.
 
-`docs/cdet_scoping.pdf` describes the design. `bench/` holds the benchmark set: `manifest.tsv`, truth BEDs and scoring scripts (`bench/scripts/score_arrays.py`, `score_calls.py`).
+## Build
+
+```sh
+git clone … cdet && git clone … mmst   # side by side
+cd cdet && cargo build --release                             # target/release/cdet
+```
+
+cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone library. The binary (`src/`) adds FASTA input via [mmft](https://docs.rs/mmft), the centromere caller and Hi-C. It needs [mmst](../mmst) (CRAM reading) checked out next to it until both are on crates.io. Release builds use fat LTO.
+
+## How it works
+
+1. **Satellite arrays** ([mmsat](mmsat/README.md)):
+   - one k-mer pass finds regions where k-mers recur nearby;
+   - periods come from recurrence distances;
+   - a de Bruijn cycle seeds each monomer consensus, which star-alignment voting then polishes;
+   - bit-parallel wraparound DP cuts arrays into monomers;
+   - k-mer containment between monomers finds HORs;
+   - circular alignment groups arrays into families.
+2. **Caller.**
+   - Each satellite family is scored genome-wide: chromosomes carrying a major locus × concentration in one locus × locus size × penalty for many loci per chromosome. A centromeric family puts one large locus on most chromosomes; rDNA, knobs and subtelomeric satellites do not.
+   - The best family's largest locus on each chromosome is the call.
+   - A dominant family spread in many loci per chromosome signals satellite-based holocentromeres.
+   - `--lineage` adds clade priors (Lepidoptera, Hemiptera, Cyperaceae, *Luzula* and others are holocentric; *Juncus* is not).
+3. **Hi-C** (optional): centromeres cluster in many nuclei, so they contact each other across chromosomes.
+   - Contacts are binned, and each satellite call gets an observed/expected trans enrichment.
+   - An iterative search finds, per chromosome, the bin most enriched for contacts with the other chromosomes' candidates. Chromosome ends are excluded, because telomeres cluster too. The search runs from two starts and keeps the more enriched solution, then refines at about a tenth of the bin size.
+   - If that enrichment is at least 2, Hi-C confirms or switches satellite calls, and calls centromeres where no satellite does.
+   - Raw pairs (`--hic-reads`) are placed by unique 21-mer minimizers of each mate's first 100 bp, with no alignment, about 2 µs per read. Exact duplicate pairs are skipped.
+
+## Outputs (`-o PREFIX`)
+
+| File | Content |
+|---|---|
+| `PREFIX.centromeres.tsv` | One row per chromosome: `call` (centromere / none / holocentric), start, end, satellite bp, family, period, HOR monomers and unit length, identity, `confidence` (high / medium / low), `source` (satellite / satellite+hic / hic), alternative loci, note |
+| `PREFIX.genome.tsv` | Genome class and confidence, prior, chromosomes called, centromeric families, Hi-C enrichments (`hic_satellite_call_enrichment`, `hic_predicted_enrichment`, `hic_end_enrichment`, `hic_informative`), then the family scores |
+| `PREFIX.arrays.tsv` | One row per tandem array (0-based, half-open): family, strand, period, copies, identity, HOR multiplicity / unit / fraction / copy identity, GC, monomer consensus in its family's orientation |
+| `PREFIX.families.tsv` | One row per satellite family: consensus length, arrays, total bp, sequences, largest array, identity, HOR arrays, consensus |
+| `PREFIX.hic.tsv` | With Hi-C: per chromosome the satellite call and its enrichment, the Hi-C-only call and its enrichment, their distance and whether they agree |
+| `PREFIX.monomers.tsv` | With `--monomers`: every monomer copy and its identity |
+
+Chromosomes are the sequences whose FASTA description names a chromosome (ToL INSDC files do), else those at least 2% of the longest; `--min-chrom` overrides.
+
+## Performance and accuracy
+
+Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures are from 2026-11-30.
+
+| | |
+|---|---|
+| CHM13 active α-satellite HOR arrays | 99.9% bp recall, 99.9% precision; HOR units as published (DXZ1 12-mer, DYZ3 34-mer, D17Z1 16-mer) |
+| *Arabidopsis* Kew-1 CEN178 arrays | 95% recall (gaps are ATHILA insertions), 96% precision; calls 5/5 |
+| Centromere calls | CHM13 23/24 (chr3: a larger inactive array wins); maize Mo17 8/10 against CENH3 (CEN5 and CEN8 have no CentC) |
+| TE centromeres, Hi-C only | *Ailanthus* 31/32, *Geum* 21/21 chromosomes overlap the CAP atlas regions |
+| Genome classes | 13/13 benchmark genomes; the 6 holocentric genomes in a 26-genome ToL panel show no centromere clustering |
+| Speed, Kew-1 (135 Mb) | 2.7 s on 16 threads; 19 CPU-s, against FasTAN 69 and TRASH_2 9,852 |
+| Speed, CHM13 (3.1 Gb) | about 1 min on 24 threads, 2.4 GB (1.1 GB on 4 threads) |
+| Hi-C from raw pairs | Kew-1 352M pairs in 1 min 9 s, *Geum* 461M in 2 min 6 s (24 threads, whole `cdet call`) |
+
+## Limits
+
+- **Only candidates.** Centromere identity is epigenetic. Sequence and Hi-C propose candidates, and cannot tell an active array from an inactive one.
+- **TE-based and cryptic centromeres** are called only through Hi-C, and only where centromeres cluster (`hic_informative yes`).
+- **Holocentric genomes without a satellite** (e.g. Lepidoptera) need `--lineage`. Without it they can come out as low-confidence satellite calls.
+- **Thresholds** were set on about a dozen genomes. Hi-C results vary slightly between runs, because the duplicate filter runs in parallel.
+- **Hi-C CRAMs:** most ToL Hi-C CRAMs from 2022 to mid-2025 hold read 1 only (`bwa-mem2 -p` with two FASTQs). With `--hic` their contacts come from chimeric reads; `--hic-reads` on the raw pairs gives far more.
+
+## Layout
+
+| Path | |
+|---|---|
+| `mmsat/` | satellite engine library |
+| `src/` | `cdet` binary: `caller.rs`, `hic.rs`, `place.rs` (Hi-C read placer), `eval.rs` |
+| `bench/` | truth sets, comparator timings, ToL panel, scoring scripts |
+| `docs/` | scoping report (`cdet_scoping.pdf`), research notes |
+
+License: MIT.

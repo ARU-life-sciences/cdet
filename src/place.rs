@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
-use satin::seq::ENC;
+use mmsat::seq::ENC;
 use std::path::Path;
 
 const REPEAT: u32 = u32::MAX;
@@ -21,12 +21,24 @@ const REPEAT: u32 = u32::MAX;
 const CLUSTER_BP: u64 = 300;
 const MAX_HITS: usize = 64;
 
+/// Size of a [`Placer`] index.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlacerStats {
+    /// Minimizers inserted (unique and repeated).
     pub minimizers: u64,
+    /// Table slots (8 bytes each).
     pub slots: u64,
 }
 
+/// Unique-minimizer index of an assembly; see the module docs.
+///
+/// ```no_run
+/// let p = cdet::place::Placer::build(std::path::Path::new("asm.fa.gz"), 135_000_000, 21, 20)?;
+/// if let Some((seq, pos)) = p.place(b"ACGTTGCA...", 100) {
+///     println!("sequence {seq} (FASTA order), position {pos}");
+/// }
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub struct Placer {
     k: u32,
     w: usize,
@@ -38,6 +50,7 @@ pub struct Placer {
     offsets: Vec<u64>,
     /// cluster tolerance in stored position units
     tol: u32,
+    /// Index size.
     pub stats: PlacerStats,
 }
 
@@ -267,7 +280,7 @@ mod tests {
     #[test]
     fn minimizers_are_strand_symmetric() {
         let s = b"ACGTTGCATGCATTTACGGATCCGATCGATCGGGCTAGCTAGCATCGATCAGCTACGATCAGCTAGCTAGGCTAGCATCGAT";
-        let rc = satin::seq::revcomp(&satin::seq::encode(s));
+        let rc = mmsat::seq::revcomp(&mmsat::seq::encode(s));
         let (mut a, mut b) = (Vec::new(), Vec::new());
         minimizers(s.iter().map(|&c| ENC[c as usize]), 21, 8, |h, _| a.push(h));
         minimizers(rc.iter().copied(), 21, 8, |h, _| b.push(h));

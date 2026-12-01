@@ -15,7 +15,7 @@
 //!   contacts with the other chromosomes' current centromere bins.
 
 use anyhow::{Context, Result};
-use satin::SeqInfo;
+use mmsat::SeqInfo;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -171,23 +171,12 @@ pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) ->
     Ok((bn.b, stats))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mapper {
-    /// unique-minimizer lookup (crate::place): about a microsecond per read
-    Kmer,
-    /// rammap short-read chaining: about 100-400 microseconds per read
-    Rammap,
-}
-
 pub struct RawOptions {
-    pub mapper: Mapper,
     /// stop after this many read pairs (0: all)
     pub max_pairs: u64,
     /// place the first this many bases of each read (its 5' end)
     pub trim: usize,
-    /// rammap: ignore minimizers occurring more often than this
-    pub max_occ: usize,
-    /// kmer placer: k-mer size and minimizer window
+    /// placer k-mer size and minimizer window
     pub k: u32,
     pub w: usize,
     /// skip read pairs whose first 32 bases on both mates were seen before
@@ -257,52 +246,15 @@ pub fn load_pairs(
     let mut bn = Binner::new(seqs, is_chrom, o.target_bins);
     let ci = bn.chrom_index(seqs);
     let trim = ro.trim.max(20);
-    let q = o.min_mapq;
-    // one placement function per mapper: read -> (chromosome index, 0-based position)
-    let placer;
-    let aligner;
-    let mut index_note = String::new();
-    let seq_chrom: Vec<Option<usize>>;
-    let place: Box<dyn Fn(&[u8]) -> Option<(usize, usize)> + Sync> = match ro.mapper {
-        Mapper::Kmer => {
-            let genome: u64 = seqs.iter().map(|s| s.len as u64).sum();
-            placer = cdet::place::Placer::build(fasta, genome, ro.k, ro.w)?;
-            index_note = format!(
-                " ({} minimizers, {} MB)",
-                placer.stats.minimizers,
-                placer.stats.slots * 8 / 1_000_000
-            );
-            anyhow::ensure!(placer.n_seqs() == seqs.len(), "placer index and assembly disagree on sequence count");
-            seq_chrom = seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
-            let (p, sc) = (&placer, &seq_chrom);
-            Box::new(move |seq: &[u8]| {
-                let (si, pos) = p.place(seq, trim)?;
-                Some(((*sc.get(si)?)?, pos as usize))
-            })
-        }
-        Mapper::Rammap => {
-            // read the assembly with mmft (rammap's own reader rejects BGZF FASTA)
-            let mut rd = mmft::open(fasta).with_context(|| format!("opening {}", fasta.display()))?;
-            let mut ref_seqs = Vec::new();
-            while let Some(rec) = rd.next()? {
-                ref_seqs.push((String::from_utf8_lossy(rec.id()).into_owned(), rec.bases().into_owned()));
-            }
-            aligner = rammap::Aligner::builder(rammap::Preset::Sr)
-                .cigar(false)
-                .mid_occ(ro.max_occ.max(1))
-                .from_seqs(ref_seqs)
-                .with_context(|| format!("indexing {}", fasta.display()))?;
-            seq_chrom = aligner.index().seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
-            let (al, sc) = (&aligner, &seq_chrom);
-            Box::new(move |seq: &[u8]| {
-                let res = al.map_seq("", &seq[..seq.len().min(trim)]);
-                let m = res.mappings.iter().find(|m| m.is_primary)?;
-                if m.mapq < q as i32 {
-                    return None;
-                }
-                Some(((*sc.get(m.target_id as usize)?)?, m.target_start as usize))
-            })
-        }
+    // read -> (chromosome index, 0-based position), by unique minimizers
+    let genome: u64 = seqs.iter().map(|s| s.len as u64).sum();
+    let placer = cdet::place::Placer::build(fasta, genome, ro.k, ro.w)?;
+    let index_note = format!(" ({} minimizers, {} MB)", placer.stats.minimizers, placer.stats.slots * 8 / 1_000_000);
+    anyhow::ensure!(placer.n_seqs() == seqs.len(), "placer index and assembly disagree on sequence count");
+    let seq_chrom: Vec<Option<usize>> = seqs.iter().map(|s| ci.get(s.name.as_str()).copied()).collect();
+    let place = |seq: &[u8]| -> Option<(usize, usize)> {
+        let (si, pos) = placer.place(seq, trim)?;
+        Some(((*seq_chrom.get(si)?)?, pos as usize))
     };
     let ti = t0.elapsed().as_secs_f64();
     let want = mmst::Want { seq: true, ..Default::default() };
@@ -391,10 +343,7 @@ pub fn load_pairs(
     let (bn, both) = walk?;
     let pairs = pairs.into_inner();
     let dups = dups.into_inner();
-    let how = match ro.mapper {
-        Mapper::Kmer => format!("unique {}-mer minimizers, w {}", ro.k, ro.w),
-        Mapper::Rammap => format!("rammap sr chaining, MAPQ >= {q}"),
-    };
+    let how = format!("unique {}-mer minimizers, w {}", ro.k, ro.w);
     let tm = t0.elapsed().as_secs_f64() - ti;
     let summary = format!(
         "index {ti:.1}s{index_note}; {pairs} read pairs ({dups} duplicates skipped) placed by 5' {trim} bp ({how}) in {tm:.1}s ({:.2} M pairs/s), {both} with both ends placed",
