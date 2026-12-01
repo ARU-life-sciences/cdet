@@ -2,12 +2,13 @@
 
 Fast centromere detection for eukaryotic genome assemblies, in pure Rust.
 
-For each chromosome, cdet reports where the centromere is, how big it is and what it is made of. It covers satellite arrays (monomer, period, higher-order repeats, homogeneity) and, given Hi-C, centromeres found from nuclear clustering alone, such as transposon-based ones. It also classifies the genome: satellite, Hi-C-only, holocentric, or no satellite centromere.
+For each chromosome, cdet reports where the centromere is, how big it is and what it is made of. It covers satellite arrays (monomer, period, higher-order repeats, homogeneity), transposon-based centromeres (a repeat family concentrated in one locus per chromosome), and, given Hi-C, centromeres found from nuclear clustering alone, such as repeat-free ones. It also classifies the genome: satellite, Hi-C-only, holocentric, or no satellite centromere.
 
 ```sh
 cdet call ASM.fa.gz -o out/ASM                                  # sequence only
-cdet call ASM.fa.gz -o out/ASM --hic ALIGNED.cram               # + Hi-C from aligned reads
+cdet call ASM.fa.gz -o out/ASM --hic ALIGNED.cram               # + Hi-C from aligned reads (CRAM, BAM or SAM)
 cdet call ASM.fa.gz -o out/ASM --hic-reads RAW1.cram,RAW2.cram  # + Hi-C from raw read pairs
+cdet call ASM.fa.gz -o out/ASM --hic-reads R1.fq.gz,R2.fq.gz    # ... or from FASTQ pairs
 cdet call ASM.fa.gz -o out/ASM --lineage 'Insecta;Lepidoptera'  # + clade prior
 cdet arrays ASM.fa.gz -o out/ASM [--monomers]                   # satellite arrays only
 cdet eval --truth T.bed --kinds array --calls out/ASM.centromeres.tsv
@@ -38,19 +39,26 @@ cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone librar
    - The best family's largest locus on each chromosome is the call.
    - A dominant family spread in many loci per chromosome signals satellite-based holocentromeres.
    - `--lineage` adds clade priors (Lepidoptera, Hemiptera, Cyperaceae, *Luzula* and others are holocentric; *Juncus* is not).
-3. **Hi-C** (optional): centromeres cluster in many nuclei, so they contact each other across chromosomes.
+3. **Transposon families** (sequence only; `--no-repeats` skips it):
+   - In the same FASTA pass, one canonical 21-mer in 32 is kept genome-wide (by hash, so every copy of a kept k-mer is kept).
+   - For each interspersed k-mer (copies not within 1 kb of each other, unlike satellites), each chromosome's densest window (2% of it) is found. A k-mer of a centromeric family has most of its copies in one window on at least half the chromosomes.
+   - Whether the genome has such a family is decided out of sample, as for Hi-C: k-mers chosen on half the chromosomes (20 random splits) must agree on one place per chromosome on the other half, beyond other k-mers as common (excess at least 0.15), with under 35% of those places at chromosome ends (subtelomeric repeats). Maize 0.33, einkorn 0.27, *Geum* 0.69, *Ailanthus* 0.82; *Arabidopsis* (satellite) 0.01, *Luzula* (holocentric) 0.10; *Pieris* 92% at ends; holocentric moths and the donkey (repeat-free centromeres) have no such family.
+   - Candidates per chromosome: the concentrated k-mers' copies piled up, smoothed over 1% of the chromosome; up to three peaks.
+   - Against satellite calls: if satellite loci sit at the repeat peaks on at least half the chromosomes (maize: CentC inside the CRM clusters), the satellite stands and repeats only fill chromosomes it missed; otherwise the repeat family wins (with Hi-C, the set whose loci cluster more), and a dispersed satellite no longer implies holocentromeres. A clade prior is never overridden.
+4. **Hi-C** (optional): centromeres cluster in many nuclei, so they contact each other across chromosomes.
    - Contacts are binned, and each satellite call gets an observed/expected trans enrichment.
    - An iterative search finds, per chromosome, the bin most enriched for contacts with the other chromosomes' candidates. Chromosome ends are excluded, because telomeres cluster too. The search runs from two starts and keeps the more enriched solution, then refines at about a tenth of the bin size.
    - Whether Hi-C is informative is decided out of sample, so the search's own selection bias cannot pass for clustering. Chromosomes are split at random into halves (20 times). Loci found in one half from that half's contacts choose the other half's loci, and the score is the enrichment among the other half's loci, from contacts no step used. Hi-C counts if this beats random interior bins by at least 0.3, and if under 35% of the loci sit next to chromosome ends (telomere clustering). On the ToL panel, holocentric genomes score -0.03 to 0.06, and genomes with known clustering 0.4 to 5.8.
-   - If informative, Hi-C confirms or switches satellite calls, and calls centromeres where no satellite does.
-   - Raw pairs (`--hic-reads`) are placed by unique 21-mer minimizers of each mate's first 100 bp, with no alignment, about 2 µs per read. Exact duplicate pairs are skipped.
+   - If informative, Hi-C confirms satellite or repeat calls, chooses among a chromosome's candidates, and calls centromeres where neither gives one. Repeat loci stay the call where Hi-C agrees: they fit CENH3 domains better than the Hi-C peak.
+   - Aligned reads may be CRAM (read selectively), BAM or SAM. `--hic-max-nm N` keeps reads with at most N differences from the assembly, for hybrids mapped to one parent (a mule on the donkey assembly).
+   - Raw pairs (`--hic-reads`: unaligned CRAM, or FASTQ as R1,R2 file pairs) are placed by unique 21-mer minimizers of each mate's first 100 bp, with no alignment, about 2 µs per read. Exact duplicate pairs are skipped.
 
 ## Outputs (`-o PREFIX`)
 
 | File | Content |
 |---|---|
-| `PREFIX.centromeres.tsv` | One row per chromosome: `call` (centromere / none / holocentric), start, end, satellite bp, family, period, HOR monomers and unit length, identity, `confidence` (high / medium / low), `source` (satellite / satellite+hic / hic), alternative loci, note |
-| `PREFIX.genome.tsv` | Genome class and confidence, prior, chromosomes called, centromeric families, Hi-C enrichments (`hic_satellite_call_enrichment`, `hic_predicted_enrichment`, `hic_end_enrichment`, `hic_held_out_enrichment` with its random baseline and share of loci at ends, `hic_informative` with the reason), then the family scores |
+| `PREFIX.centromeres.tsv` | One row per chromosome: `call` (centromere / none / holocentric), start, end, satellite bp, family, period, HOR monomers and unit length, identity, `confidence` (high / medium / low), `source` (satellite / satellite+hic / repeats / repeats+hic / hic), alternative loci, note |
+| `PREFIX.genome.tsv` | Genome class and confidence, prior, chromosomes called, centromeric families; the repeat scan (`repeat_kmers`, `repeat_held_out`, `repeat_informative` with the reason, `repeat_decision`); Hi-C enrichments (`hic_satellite_call_enrichment`, `hic_repeat_call_enrichment`, `hic_predicted_enrichment`, `hic_end_enrichment`, `hic_held_out_enrichment` with its random baseline and share of loci at ends, `hic_informative` with the reason), then the family scores |
 | `PREFIX.arrays.tsv` | One row per tandem array (0-based, half-open): family, strand, period, copies, identity, HOR multiplicity / unit / fraction / copy identity, GC, monomer consensus in its family's orientation |
 | `PREFIX.families.tsv` | One row per satellite family: consensus length, arrays, total bp, sequences, largest array, identity, HOR arrays, consensus |
 | `PREFIX.hic.tsv` | With Hi-C: per chromosome the satellite call and its enrichment, the Hi-C-only call and its enrichment, their distance and whether they agree |
@@ -76,7 +84,7 @@ Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures a
 ## Limits
 
 - **Only candidates.** Centromere identity is epigenetic. Sequence and Hi-C propose candidates, and cannot tell an active array from an inactive one.
-- **TE-based and cryptic centromeres** are called only through Hi-C, and only where centromeres cluster (`hic_informative yes`).
+- **Transposon-based centromeres** are called from sequence when one repeat family marks them (einkorn 7/7 CENH3 domains, *Geum* 21/21 and *Ailanthus* 31/32 CAP regions, all with the repeat loci). Peaks span the centromeric repeat region, which can be wider than the active domain (einkorn 10-15 Mb against 5 Mb CENH3) or sit beside it (maize CEN5 and CEN8, 1.5 Mb). Repeat-free centromeres (half the donkey's) are found only through Hi-C, and only where centromeres cluster (`hic_informative yes`).
 - **Holocentric genomes without a satellite** (e.g. Lepidoptera) need `--lineage`. Without it they can come out as low-confidence satellite calls.
 - **Thresholds** were set on about a dozen genomes. Hi-C results vary slightly between runs, because the duplicate filter runs in parallel.
 - **Hi-C CRAMs:** most ToL Hi-C CRAMs from 2022 to mid-2025 hold read 1 only (`bwa-mem2 -p` with two FASTQs). With `--hic` their contacts come from chimeric reads; `--hic-reads` on the raw pairs gives far more.

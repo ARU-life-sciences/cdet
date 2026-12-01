@@ -380,6 +380,115 @@ pub fn hic_informative(predicted: f64, held: &crate::hic::HeldOut) -> (bool, Str
     }
 }
 
+/// Fewest k-mers chosen per split for a repeat family to be judged.
+pub const REPEAT_MIN_CHOSEN: f64 = 50.0;
+/// Least excess agreement out of sample (k-mers chosen on half the
+/// chromosomes pick one place on the others, against other k-mers as
+/// common). ToL and benchmark genomes: maize 0.33, einkorn 0.27, Juncus
+/// 0.33, Geum 0.69, Ailanthus 0.82; Arabidopsis (satellite) 0.01.
+pub const REPEAT_MIN_AGREEMENT: f64 = 0.15;
+/// Above this share of agreed places at chromosome ends, the family is
+/// subtelomeric (Pieris: 92%).
+pub const REPEAT_MAX_AT_ENDS: f64 = 0.35;
+
+/// Whether the genome has a centromeric repeat family, and why.
+pub fn repeat_informative(r: &crate::repeats::RepeatResult) -> (bool, String) {
+    let h = &r.held;
+    if h.splits == 0 {
+        return (false, "out-of-sample test not run (under 4 chromosomes)".into());
+    }
+    let excess = h.agree_carried - h.agree_carried_other;
+    if h.n_chosen < REPEAT_MIN_CHOSEN {
+        (false, format!("no concentrated repeat family ({:.0} k-mers per split)", h.n_chosen))
+    } else if h.at_ends >= REPEAT_MAX_AT_ENDS {
+        (false, format!("repeat family at chromosome ends ({:.0}% of places): subtelomeric", 100.0 * h.at_ends))
+    } else if excess < REPEAT_MIN_AGREEMENT {
+        (false, format!("concentrated k-mers do not agree on one place out of sample (excess {excess:.2})"))
+    } else {
+        (true, format!("one repeat family per chromosome out of sample (agreement excess {excess:.2}, {:.0} k-mers)", h.n_chosen))
+    }
+}
+
+/// How close (bp) a satellite call must be to its chromosome's strongest
+/// repeat peak for the two to count as the same centromere.
+pub const REPEAT_SAT_TOL: usize = 2_000_000;
+
+/// Calls from a centromeric repeat family, weighed against the satellite
+/// calls. Without satellite calls (no satellite centromere, or a dispersed
+/// satellite read as holocentric), the repeat family gives every
+/// chromosome's call: its strongest peak, the others kept as candidates for
+/// Hi-C to choose among (class "transposon"). With satellite calls, the
+/// satellite stands if its loci sit at the repeat peaks on at least half
+/// the chromosomes (maize: CentC inside the CRM clusters), and the repeat
+/// family then only calls chromosomes the satellite missed; if they mostly
+/// disagree, the family whose loci cluster more in Hi-C wins (`hic`:
+/// satellite and repeat calls' O/E), or without Hi-C the repeat family,
+/// whose one-locus-per-chromosome pattern was tested out of sample. A clade
+/// prior of holocentricity is never overridden. Returns what was decided.
+pub fn integrate_repeats(c: &mut Calls, peaks: &[Vec<crate::repeats::Peak>], informative: bool, hic: Option<(Option<f64>, Option<f64>)>) -> String {
+    if !informative {
+        return "satellite calls kept (no repeat family)".into();
+    }
+    if c.prior.is_some_and(|(p, _)| p.holocentric()) {
+        return "holocentric prior kept".into();
+    }
+    let satellite = c.class == "satellite";
+    let near = |l: &Locus, p: &crate::repeats::Peak| -> bool {
+        let d = if l.end <= p.start { p.start - l.end } else { l.start.saturating_sub(p.end) };
+        d <= REPEAT_SAT_TOL
+    };
+    let (mut both, mut agree) = (0, 0);
+    for cc in &c.chroms {
+        if let (Some(l), Some(p)) = (&cc.locus, peaks[cc.seq].first()) {
+            both += 1;
+            agree += usize::from(near(l, p));
+        }
+    }
+    let (repeats_win, why) = if !satellite {
+        (true, format!("repeat family called ({})", c.class))
+    } else if agree * 2 >= both.max(1) {
+        (false, format!("satellite and repeat loci agree on {agree}/{both} chromosomes"))
+    } else if let Some((sat, rep)) = hic {
+        let (s, r) = (sat.unwrap_or(0.0), rep.unwrap_or(0.0));
+        (r > s, format!("satellite and repeat loci agree on {agree}/{both} chromosomes; Hi-C O/E satellite {s:.2}, repeats {r:.2}"))
+    } else {
+        (true, format!("satellite and repeat loci agree on {agree}/{both} chromosomes; repeat family chosen (tested out of sample)"))
+    };
+    let mut used = 0;
+    for cc in c.chroms.iter_mut() {
+        if !repeats_win && cc.locus.is_some() {
+            continue;
+        }
+        let ps = &peaks[cc.seq];
+        let Some(p) = ps.first() else {
+            if repeats_win {
+                cc.locus = None;
+                cc.candidates.clear();
+                cc.confidence = None;
+                cc.source = "-";
+                cc.note = "no repeat peak".into();
+            }
+            continue;
+        };
+        let cands: Vec<Locus> = ps.iter().map(|p| Locus { seq: cc.seq, start: p.start, end: p.end, sat_bp: 0, arrays: Vec::new() }).collect();
+        let ratio = p.weight / p.second.max(1e-9);
+        cc.locus = Some(cands[0].clone());
+        cc.alternatives = cands.len() - 1;
+        cc.second_bp = 0;
+        cc.candidates = cands;
+        cc.confidence = Some(if ratio >= 3.0 { Confidence::Medium } else { Confidence::Low });
+        cc.source = "repeats";
+        cc.note = format!("repeat peak {ratio:.1}x the next on the chromosome; {} concentrated k-mers", p.kmers);
+        used += 1;
+    }
+    if repeats_win && used > 0 {
+        c.class = "transposon (concentrated repeat family; no satellite centromere)".into();
+        c.confidence = Confidence::Medium;
+        c.centromeric.clear();
+    }
+    format!("{why}; {}", if repeats_win { "repeat calls" } else { "satellite calls, repeats fill gaps" })
+}
+
 /// Folds Hi-C evidence into the calls. `pred[i]`: Hi-C-only centromere
 /// (start, end, O/E) for chromosome i (in `c.chroms` order); `tol`: how far
 /// (bp) a call may sit from the Hi-C peak and still agree (array cores map
@@ -398,27 +507,45 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
         }
     };
     let satellite = c.class == "satellite";
+    let repeats = c.class.starts_with("transposon");
     for (cc, p) in c.chroms.iter_mut().zip(pred) {
         let Some((ps, pe, oe)) = *p else { continue };
-        if satellite {
+        if satellite || repeats {
+            // Hi-C confirms or chooses among repeat candidates; the repeat
+            // locus stays the call (on Geum and Ailanthus it fits the
+            // centromere better than the Hi-C peak, which sits on its flank)
+            let from_repeats = cc.source == "repeats";
+            let hic_locus = Locus { seq: cc.seq, start: ps, end: pe, sat_bp: 0, arrays: Vec::new() };
             match &cc.locus {
                 Some(l) if dist(l, ps, pe) <= tol => {
-                    cc.source = "satellite+hic";
-                    cc.confidence = cc.confidence.map(|x| if x == Confidence::Low { Confidence::Medium } else { Confidence::High });
+                    if from_repeats {
+                        cc.note = format!("{}; Hi-C peak at {ps}-{pe}", cc.note);
+                        cc.source = "repeats+hic";
+                        cc.confidence = Some(Confidence::High);
+                    } else {
+                        cc.source = "satellite+hic";
+                        cc.confidence = cc.confidence.map(|x| if x == Confidence::Low { Confidence::Medium } else { Confidence::High });
+                    }
                 }
                 Some(_) => {
-                    if let Some(alt) = cc.candidates.iter().skip(1).find(|l| dist(l, ps, pe) <= tol) {
-                        cc.locus = Some(alt.clone());
-                        cc.source = "satellite+hic";
+                    if let Some(alt) = cc.candidates.iter().skip(1).find(|l| dist(l, ps, pe) <= tol).cloned() {
+                        if from_repeats {
+                            cc.note = format!("Hi-C chose another repeat candidate (Hi-C peak at {ps}-{pe})");
+                            cc.locus = Some(alt);
+                            cc.source = "repeats+hic";
+                        } else {
+                            cc.locus = Some(alt);
+                            cc.source = "satellite+hic";
+                            cc.note = "Hi-C chose a smaller satellite locus".into();
+                        }
                         cc.confidence = Some(Confidence::Medium);
-                        cc.note = "Hi-C chose a smaller satellite locus".into();
                     } else {
                         cc.confidence = Some(Confidence::Low);
-                        cc.note = format!("Hi-C peak at {ps}-{pe}");
+                        cc.note = format!("{}{}Hi-C peak at {ps}-{pe}", cc.note, if cc.note.is_empty() { "" } else { "; " });
                     }
                 }
                 None => {
-                    cc.locus = Some(Locus { seq: cc.seq, start: ps, end: pe, sat_bp: 0, arrays: Vec::new() });
+                    cc.locus = Some(hic_locus);
                     cc.source = "hic";
                     cc.confidence = Some(if oe >= HIC_INFORMATIVE { Confidence::Medium } else { Confidence::Low });
                 }
@@ -429,7 +556,7 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
             cc.confidence = Some(if oe >= HIC_INFORMATIVE { Confidence::Medium } else { Confidence::Low });
         }
     }
-    if !satellite {
+    if !satellite && !repeats {
         c.class = "hic (centromere clustering; no satellite centromere)".into();
         c.confidence = Confidence::Medium;
     }

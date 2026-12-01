@@ -1,6 +1,7 @@
 mod caller;
 mod eval;
 mod hic;
+mod repeats;
 
 
 use anyhow::{Context, Result};
@@ -27,6 +28,47 @@ enum Cmd {
     Arrays(ArraysArgs),
     /// Score arrays or centromere calls against truth intervals (BED6 + kind)
     Eval(EvalArgs),
+    /// Experimental: interspersed repeats concentrated in one locus per chromosome
+    Repeats(RepeatsArgs),
+}
+
+#[derive(Args)]
+struct RepeatsArgs {
+    /// Assembly FASTA (plain, gzip, BGZF or zstd)
+    fasta: PathBuf,
+    /// Output prefix: PREFIX.repeat_kmers.tsv, PREFIX.repeat_peaks.tsv
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Threads (default: $LSB_DJOB_NUMPROC, else all cores)
+    #[arg(short = 'j', long)]
+    threads: Option<usize>,
+    /// k-mer size (up to 32)
+    #[arg(long, default_value_t = 21)]
+    k: usize,
+    /// Keep one k-mer in this many (by hash)
+    #[arg(long, default_value_t = 32)]
+    scale: u64,
+    /// Window, as a share of each chromosome
+    #[arg(long, default_value_t = 0.02)]
+    window_share: f64,
+    /// Smallest window (bp)
+    #[arg(long, default_value_t = 20_000)]
+    min_window: usize,
+    /// Profile bin (bp)
+    #[arg(long, default_value_t = 50_000)]
+    bin: usize,
+    /// Smooth the profile over this many bins
+    #[arg(long, default_value_t = 5)]
+    smooth: usize,
+    /// ... or over this share of the chromosome, if wider
+    #[arg(long, default_value_t = 0.01)]
+    smooth_share: f64,
+    /// Minimum excess concentration (over even spread) for a k-mer to count
+    #[arg(long, default_value_t = 0.3)]
+    min_excess: f64,
+    /// Treat sequences of at least this many bp as chromosomes
+    #[arg(long)]
+    min_chrom: Option<usize>,
 }
 
 #[derive(Args)]
@@ -94,15 +136,22 @@ struct CallArgs {
     /// descriptions naming a chromosome, else >= 2% of the longest)
     #[arg(long)]
     min_chrom: Option<usize>,
-    /// Hi-C alignments (CRAM 3.0/3.1, sequence names as in the assembly): writes PREFIX.hic.tsv
+    /// Hi-C alignments (CRAM, BAM or SAM; sequence names as in the assembly): writes PREFIX.hic.tsv
     #[arg(long)]
     hic: Option<PathBuf>,
     /// Minimum MAPQ for Hi-C contacts
     #[arg(long, default_value_t = 10)]
     hic_mapq: u8,
-    /// Raw Hi-C read pairs (unaligned CRAM, mates adjacent), placed here by
-    /// unique minimizers; instead of --hic
-    /// (several files, comma-separated, go into one map)
+    /// With --hic: keep only reads with at most this many differences (NM:i)
+    /// from the assembly, and take contacts from both mates. For hybrids
+    /// mapped to one parent's assembly (the other parent's reads cluster at
+    /// its own centromeres)
+    #[arg(long)]
+    hic_max_nm: Option<u32>,
+    /// Raw Hi-C read pairs, placed here by unique minimizers; instead of
+    /// --hic: unaligned CRAM (mates adjacent), or FASTQ as R1,R2 file pairs
+    /// (.fq/.fastq, plain or gzip). Several files, comma-separated, go into
+    /// one map
     #[arg(long, conflicts_with = "hic", value_delimiter = ',')]
     hic_reads: Vec<PathBuf>,
     /// With --hic-reads: stop after this many read pairs (0: all)
@@ -115,6 +164,9 @@ struct CallArgs {
     /// first 32 bases on both mates were seen before)
     #[arg(long)]
     hic_keep_dup: bool,
+    /// Skip the scan for a centromeric repeat (transposon) family
+    #[arg(long)]
+    no_repeats: bool,
 }
 
 #[derive(Args)]
@@ -173,7 +225,8 @@ fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
 /// Streams the assembly through the engine in batches of about
 /// `--batch-mb` Mb (only one batch of sequence in memory), then writes the
 /// array outputs. Returns the FASTA descriptions too.
-fn run_arrays(a: &CommonArgs) -> Result<(Vec<String>, Report, Instant)> {
+fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result<(Vec<String>, Report, Instant, Vec<repeats::Hit>)> {
+    use rayon::prelude::*;
     let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
     let p = a.engine.params();
@@ -183,6 +236,16 @@ fn run_arrays(a: &CommonArgs) -> Result<(Vec<String>, Report, Instant)> {
         .with_context(|| format!("opening {}", a.fasta.display()))?;
     let mut e = Engine::new(p);
     let (mut batch, mut batch_bp, mut descs, mut total) = (Vec::new(), 0usize, Vec::new(), 0usize);
+    // k-mers for the repeat-family scan, sampled from the same pass
+    let mut hits: Vec<repeats::Hit> = Vec::new();
+    let mut first_in_batch = 0usize;
+    let take = |batch: &[Sequence], first: usize, hits: &mut Vec<repeats::Hit>| {
+        if let Some(o) = sample {
+            let got: Vec<Vec<repeats::Hit>> =
+                batch.par_iter().enumerate().map(|(i, s)| repeats::sample((first + i) as u32, &s.codes, o.k, o.threshold())).collect();
+            hits.extend(got.into_iter().flatten());
+        }
+    };
     let limit = a.batch_mb.max(1) * 1_000_000;
     while let Some(rec) = rd.next()? {
         let name = String::from_utf8_lossy(rec.id()).into_owned();
@@ -192,12 +255,15 @@ fn run_arrays(a: &CommonArgs) -> Result<(Vec<String>, Report, Instant)> {
         total += s.len();
         batch.push(s);
         if batch_bp >= limit {
+            take(&batch, first_in_batch, &mut hits);
+            first_in_batch += batch.len();
             e.push(&batch);
             batch.clear();
             batch_bp = 0;
         }
     }
     if !batch.is_empty() {
+        take(&batch, first_in_batch, &mut hits);
         e.push(&batch);
     }
     drop(batch);
@@ -215,28 +281,67 @@ fn run_arrays(a: &CommonArgs) -> Result<(Vec<String>, Report, Instant)> {
     if a.monomers {
         mmsat::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r)?;
     }
-    Ok((descs, r, t0))
+    Ok((descs, r, t0, hits))
 }
 
 fn arrays(a: &ArraysArgs) -> Result<()> {
-    let (_, _, t0) = run_arrays(&a.common)?;
+    let (_, _, t0, _) = run_arrays(&a.common, None)?;
     eprintln!("cdet: done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
 fn call(a: &CallArgs) -> Result<()> {
-    let (descs, r, t0) = run_arrays(&a.common)?;
+    let ro = repeats::RepeatOptions::default();
+    let (descs, r, t0, hits) = run_arrays(&a.common, (!a.no_repeats).then_some(&ro))?;
     let seqs = r.seqs.clone();
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
     let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref());
     let out = &a.common.out;
     let sat_class = c.class.clone();
 
+    // a transposon family concentrated in one locus per chromosome
+    let mut repeat_lines: Vec<String> = Vec::new();
+    let mut rep: Option<(Vec<Vec<repeats::Peak>>, bool)> = None;
+    if !a.no_repeats {
+        let tr = Instant::now();
+        let lens: Vec<usize> = seqs.iter().map(|s| s.len).collect();
+        let nhits = hits.len();
+        let rr = repeats::analyse(hits, &lens, &is_chrom, &ro);
+        let (informative, why) = caller::repeat_informative(&rr);
+        let h = rr.held;
+        repeat_lines.push(format!(
+            "repeat_kmers\t{} sampled (1 in {}), {} with >= {} copies, {} interspersed, {} concentrated on >= half the chromosomes",
+            nhits, ro.scale, rr.kmers, repeats::MIN_COPIES, rr.interspersed, rr.selected
+        ));
+        repeat_lines.push(format!(
+            "repeat_held_out\t{:.0} k-mers chosen per split; agreement on one place {:.2} (other k-mers {:.2}); {:.0}% of places at ends; excess concentration {:.2} (other {:.2}); {} splits",
+            h.n_chosen, h.agree_carried, h.agree_carried_other, 100.0 * h.at_ends, h.chosen, h.other, h.splits
+        ));
+        repeat_lines.push(format!("repeat_informative\t{} ({why})", if informative { "yes" } else { "no" }));
+        eprintln!(
+            "cdet: repeats: {} concentrated k-mers; out of sample {:.0} chosen, agreement {:.2} vs {:.2}, {:.0}% at ends; informative: {} ({why}); {:.1}s",
+            rr.selected,
+            h.n_chosen,
+            h.agree_carried,
+            h.agree_carried_other,
+            100.0 * h.at_ends,
+            if informative { "yes" } else { "no" },
+            tr.elapsed().as_secs_f64()
+        );
+        rep = Some((rr.peaks, informative));
+    }
+    let has_hic = a.hic.is_some() || !a.hic_reads.is_empty();
+    if !has_hic && let Some((peaks, informative)) = &rep {
+        let d = caller::integrate_repeats(&mut c, peaks, *informative, None);
+        repeat_lines.push(format!("repeat_decision\t{d}"));
+        eprintln!("cdet: repeats: {d}");
+    }
+
     // Hi-C: check the satellite calls, then fold the evidence into them
     let mut hic_lines: Vec<String> = Vec::new();
     if a.hic.is_some() || !a.hic_reads.is_empty() {
         let th = Instant::now();
-        let ho = hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000 };
+        let ho = hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000, max_nm: a.hic_max_nm };
         let (bins, hs) = match (&a.hic, a.hic_reads.as_slice()) {
             (Some(cram), _) => hic::load(cram, &seqs, &is_chrom, &ho)?,
             (None, reads) if !reads.is_empty() => hic::load_pairs(
@@ -315,6 +420,18 @@ fn call(a: &CallArgs) -> Result<()> {
         );
         let pred: Vec<Option<(usize, usize, f64)>> = hr.per_chrom.iter().map(|h| h.predicted).collect();
         eprintln!("cdet: Hi-C informative: {} ({why})", if informative { "yes" } else { "no" });
+        if let Some((peaks, rep_inf)) = &rep {
+            let rcalls: Vec<Option<(usize, usize)>> =
+                c.chroms.iter().map(|cc| peaks[cc.seq].first().map(|p| (p.start, p.end))).collect();
+            let rep_oe = hic::calls_enrichment(&bins, &rcalls);
+            hic_lines.push(format!("hic_repeat_call_enrichment\t{}", rep_oe.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into())));
+            let d = caller::integrate_repeats(&mut c, peaks, *rep_inf, informative.then_some((hr.call_enrichment, rep_oe)));
+            repeat_lines.push(format!("repeat_decision\t{d}"));
+            eprintln!(
+                "cdet: repeats: {d}; repeat calls trans O/E {}",
+                rep_oe.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into())
+            );
+        }
         caller::integrate_hic(&mut c, &pred, informative, tol);
     }
 
@@ -390,7 +507,7 @@ fn call(a: &CallArgs) -> Result<()> {
             c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
         }
     )?;
-    for l in &hic_lines {
+    for l in repeat_lines.iter().chain(&hic_lines) {
         writeln!(g, "{l}")?;
     }
     writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded")?;
@@ -422,11 +539,109 @@ fn call(a: &CallArgs) -> Result<()> {
     Ok(())
 }
 
+/// `cdet repeats`: concentrated interspersed repeats (experimental).
+fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let nt = threads(a.threads);
+    rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
+    anyhow::ensure!((11..=32).contains(&a.k), "--k must be 11-32");
+    let t0 = Instant::now();
+    let threshold = u64::MAX / a.scale.max(1);
+    let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8)).with_context(|| format!("opening {}", a.fasta.display()))?;
+    let (mut seqs, mut descs, mut hits) = (Vec::new(), Vec::new(), Vec::new());
+    let mut batch: Vec<(u32, Sequence)> = Vec::new();
+    let mut batch_bp = 0usize;
+    let flush = |batch: &mut Vec<(u32, Sequence)>, hits: &mut Vec<repeats::Hit>| {
+        let got: Vec<Vec<repeats::Hit>> = batch.par_iter().map(|(i, s)| repeats::sample(*i, &s.codes, a.k, threshold)).collect();
+        hits.extend(got.into_iter().flatten());
+        batch.clear();
+    };
+    while let Some(rec) = rd.next()? {
+        let name = String::from_utf8_lossy(rec.id()).into_owned();
+        descs.push(rec.desc().map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default());
+        let s = Sequence::from_lines(name.clone(), rec.seq, rec.seq_len());
+        seqs.push(mmsat::SeqInfo { name, len: s.len() });
+        batch_bp += s.len();
+        batch.push(((seqs.len() - 1) as u32, s));
+        if batch_bp >= 500_000_000 {
+            flush(&mut batch, &mut hits);
+            batch_bp = 0;
+        }
+    }
+    flush(&mut batch, &mut hits);
+    let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
+    let nchrom = is_chrom.iter().filter(|&&c| c).count();
+    let lens: Vec<usize> = seqs.iter().map(|s| s.len).collect();
+    eprintln!("cdet: {} sequences ({nchrom} chromosomes), {} k-mer hits kept, {:.1}s", seqs.len(), hits.len(), t0.elapsed().as_secs_f64());
+    let stats = repeats::kmer_stats(hits, &lens, &is_chrom, a.window_share, a.min_window);
+    let interspersed: Vec<&repeats::KmerStat> = stats.iter().filter(|s| s.tandem < 0.5).collect();
+    let selected: Vec<&repeats::KmerStat> = interspersed
+        .iter()
+        .copied()
+        .filter(|s| s.carrying * 2 >= nchrom && s.concentration - s.expected >= a.min_excess)
+        .collect();
+    eprintln!(
+        "cdet: {} k-mers with >= {} copies, {} interspersed, {} concentrated on >= half the chromosomes, {:.1}s",
+        stats.len(),
+        repeats::MIN_COPIES,
+        interspersed.len(),
+        selected.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    let ho = repeats::held_out(&stats, &is_chrom, a.min_excess, 20);
+    eprintln!(
+        "cdet: held-out: chosen k-mers {:.0} per split; excess concentration on unseen chromosomes {:.3} (other k-mers {:.3}); agreement on one place {:.2} (other {:.2}); among carried copies {:.2} (other {:.2}); {:.0}% of places at ends; {} splits",
+        ho.n_chosen, ho.chosen, ho.other, ho.agree, ho.agree_other, ho.agree_carried, ho.agree_carried_other, 100.0 * ho.at_ends, ho.splits
+    );
+    let mut w = create(&a.out, ".repeat_kmers.tsv")?;
+    writeln!(w, "hash\tcopies\tpresent\tcarrying\tconcentration\texpected\ttandem\twindows")?;
+    for s in stats.iter().filter(|s| s.carrying >= 2) {
+        let wins: Vec<String> = s.windows.iter().map(|&(q, x, y)| format!("{}:{x}-{y}", seqs[q as usize].name)).collect();
+        writeln!(
+            w,
+            "{:016x}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}",
+            s.hash,
+            s.copies,
+            s.present,
+            s.carrying,
+            s.concentration,
+            s.expected,
+            s.tandem,
+            wins.join(",")
+        )?;
+    }
+    let peaks = repeats::peaks(&selected, &lens, &is_chrom, a.bin, a.smooth, a.smooth_share, 1);
+    let mut w = create(&a.out, ".repeat_peaks.tsv")?;
+    writeln!(w, "chrom\tstart\tend\tweight\tsecond\tratio\tkmers")?;
+    for (s, p) in peaks.iter().enumerate() {
+        if !is_chrom[s] {
+            continue;
+        }
+        match p.first() {
+            Some(p) => writeln!(
+                w,
+                "{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}",
+                seqs[s].name,
+                p.start,
+                p.end,
+                p.weight,
+                p.second,
+                p.weight / p.second.max(1e-9),
+                p.kmers
+            )?,
+            None => writeln!(w, "{}\t-\t-\t0\t0\t0\t0", seqs[s].name)?,
+        }
+    }
+    eprintln!("cdet: wrote {} and {} in {:.1}s", with_suffix(&a.out, ".repeat_kmers.tsv").display(), with_suffix(&a.out, ".repeat_peaks.tsv").display(), t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
         Cmd::Call(a) => call(a),
         Cmd::Arrays(a) => arrays(a),
+        Cmd::Repeats(a) => repeat_scan(a),
         Cmd::Eval(e) => {
             anyhow::ensure!(e.calls.is_some() || e.arrays.is_some(), "give --calls and/or --arrays");
             if let Some(a) = &e.arrays {

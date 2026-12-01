@@ -22,6 +22,9 @@ use std::path::Path;
 pub struct HicOptions {
     pub min_mapq: u8,
     pub target_bins: usize,
+    /// keep only reads with at most this many differences (NM) from the
+    /// assembly (hybrid samples)
+    pub max_nm: Option<u32>,
 }
 
 pub struct Bins {
@@ -144,24 +147,30 @@ impl Binner {
     }
 }
 
-/// Bins the contacts of aligned Hi-C reads (`cram`) between chromosomes.
-pub fn load(cram: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) -> Result<(Bins, HicStats)> {
+/// Bins the contacts of aligned Hi-C reads (CRAM, BAM or SAM) between
+/// chromosomes. CRAM is read selectively (only the fields contacts need);
+/// BAM and SAM are read whole.
+pub fn load(path: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) -> Result<(Bins, HicStats)> {
+    use mmst::Source;
     let mut bn = Binner::new(seqs, is_chrom, o.target_bins);
-    let mut r = mmst::open_cram(cram).with_context(|| format!("opening {}", cram.display()))?;
+    let r = mmst::open(path).with_context(|| format!("opening {}", path.display()))?;
     let ci = bn.chrom_index(seqs);
-    let ref_chrom: Vec<Option<usize>> =
-        r.header.refs.iter().map(|(name, _)| ci.get(name.as_str()).copied()).collect();
+    let ref_chrom: Vec<Option<usize>> = r.header().refs.iter().map(|(name, _)| ci.get(name.as_str()).copied()).collect();
     if ref_chrom.iter().all(|x| x.is_none()) {
-        anyhow::bail!("no CRAM reference name matches an assembly chromosome");
+        anyhow::bail!("no Hi-C reference name matches an assembly chromosome");
     }
-    let opts = mmst::hic::ContactOptions { min_mapq: o.min_mapq, ..Default::default() };
-    let st = mmst::hic::contacts(&mut r, &opts, |cs| {
+    let opts = mmst::hic::ContactOptions { min_mapq: o.min_mapq, max_nm: o.max_nm, ..Default::default() };
+    let mut add = |cs: &[mmst::hic::Contact]| {
         for c in cs {
             if let (Some(Some(c1)), Some(Some(c2))) = (ref_chrom.get(c.r1 as usize), ref_chrom.get(c.r2 as usize)) {
                 bn.add(*c1, c.p1.saturating_sub(1) as usize, *c2, c.p2.saturating_sub(1) as usize);
             }
         }
-    })
+    };
+    let st = match r {
+        mmst::AnyReader::Cram(mut c) => mmst::hic::contacts(&mut c, &opts, &mut add),
+        mut other => mmst::hic::contacts_any(&mut other, &opts, &mut add),
+    }
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let summary = format!(
         "{} records, {} primary ({} paired), {} duplicates, {} below MAPQ {}, {} pair + {} chimeric contacts",
@@ -282,7 +291,22 @@ pub fn load_pairs(
         });
         // every file into the same map and duplicate filter
         let mut res: Result<()> = Ok(());
-        for path in reads {
+        if reads.iter().all(|p| is_fastq(p)) {
+            res = fastq_pairs(reads, max_pairs, |a: &[u8], b: &[u8], out: &mut Vec<(u32, u32, u32, u32)>| -> bool {
+                if let Some(sn) = &seen
+                    && sn.test_and_set(pair_key(a, b))
+                {
+                    return false;
+                }
+                if let Some((c1, p1)) = place(a)
+                    && let Some((c2, p2)) = place(b)
+                {
+                    out.push((c1 as u32, p1 as u32, c2 as u32, p2 as u32));
+                }
+                true
+            }, &pairs, &dups, &btx);
+        }
+        for path in reads.iter().filter(|p| !is_fastq(p)) {
             if pairs.load(Ordering::Relaxed) >= max_pairs {
                 break;
             }
@@ -351,6 +375,113 @@ pub fn load_pairs(
     );
     let stats = HicStats { contacts: both, used: bn.used, trans: bn.trans, summary };
     Ok((bn.b, stats))
+}
+
+/// Is this a FASTQ file (by name: .fq or .fastq, optionally .gz/.bgz)?
+fn is_fastq(p: &Path) -> bool {
+    let n = p.to_string_lossy().to_ascii_lowercase();
+    let n = n.strip_suffix(".gz").or_else(|| n.strip_suffix(".bgz")).unwrap_or(&n).to_string();
+    n.ends_with(".fq") || n.ends_with(".fastq")
+}
+
+/// A read name without a /1 or /2 suffix or anything after a space.
+fn mate_name(id: &[u8]) -> &[u8] {
+    let id = id.split(|&c| c == b' ' || c == b'\t').next().unwrap_or(id);
+    if id.len() > 2 && id[id.len() - 2] == b'/' { &id[..id.len() - 2] } else { id }
+}
+
+/// Raw pairs from FASTQ files given as R1, R2 (, R1, R2 ...): read in
+/// lockstep (mate names must match) on a reader thread, in batches placed
+/// on rayon's pool. `each(mate1, mate2, out)` places a pair (false: a
+/// duplicate). Only the first 128 bases of each mate are kept.
+#[allow(clippy::too_many_arguments)]
+fn fastq_pairs<F>(
+    reads: &[std::path::PathBuf],
+    max_pairs: u64,
+    each: F,
+    pairs: &std::sync::atomic::AtomicU64,
+    dups: &std::sync::atomic::AtomicU64,
+    btx: &std::sync::mpsc::SyncSender<Vec<(u32, u32, u32, u32)>>,
+) -> Result<()>
+where
+    F: Fn(&[u8], &[u8], &mut Vec<(u32, u32, u32, u32)>) -> bool + Sync,
+{
+    use rayon::prelude::*;
+    use std::sync::atomic::Ordering;
+    anyhow::ensure!(reads.len() % 2 == 0, "FASTQ Hi-C reads come in R1,R2 file pairs");
+    const BATCH: usize = 1 << 18;
+    const KEEP: usize = 128;
+    for files in reads.chunks(2) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<(Vec<u8>, Vec<u8>)>>>(2);
+        let r = std::thread::scope(|sc| -> Result<()> {
+            let (f1, f2) = (files[0].clone(), files[1].clone());
+            sc.spawn(move || {
+                let run = || -> Result<()> {
+                    let mut r1 = mmft::open_with_threads(&f1, 4).with_context(|| format!("opening {}", f1.display()))?;
+                    let mut r2 = mmft::open_with_threads(&f2, 4).with_context(|| format!("opening {}", f2.display()))?;
+                    let mut sent = 0u64;
+                    loop {
+                        let mut batch = Vec::with_capacity(BATCH);
+                        while batch.len() < BATCH && sent + (batch.len() as u64) < max_pairs {
+                            let a = r1.next()?;
+                            let (id1, s1) = match &a {
+                                Some(x) => (mate_name(x.id()).to_vec(), x.bases()[..x.seq_len().min(KEEP)].to_vec()),
+                                None => break,
+                            };
+                            let Some(y) = r2.next()? else { anyhow::bail!("{} ends before {}", f2.display(), f1.display()) };
+                            anyhow::ensure!(
+                                mate_name(y.id()) == id1.as_slice(),
+                                "mates out of step: {} and {}",
+                                String::from_utf8_lossy(&id1),
+                                String::from_utf8_lossy(y.id())
+                            );
+                            batch.push((s1, y.bases()[..y.seq_len().min(KEEP)].to_vec()));
+                        }
+                        if batch.is_empty() {
+                            return Ok(());
+                        }
+                        sent += batch.len() as u64;
+                        if tx.send(Ok(batch)).is_err() {
+                            return Ok(());
+                        }
+                    }
+                };
+                if let Err(e) = run() {
+                    let _ = tx.send(Err(e));
+                }
+            });
+            for batch in rx {
+                let batch = batch?;
+                let outs: Vec<(Vec<(u32, u32, u32, u32)>, u64)> = batch
+                    .par_chunks(4096)
+                    .map(|ch| {
+                        let mut out = Vec::with_capacity(ch.len());
+                        let mut nd = 0;
+                        for (a, b) in ch {
+                            if !each(a, b, &mut out) {
+                                nd += 1;
+                            }
+                        }
+                        (out, nd)
+                    })
+                    .collect();
+                let n = batch.len() as u64;
+                for (out, nd) in outs {
+                    dups.fetch_add(nd, Ordering::Relaxed);
+                    let _ = btx.send(out);
+                }
+                if pairs.fetch_add(n, Ordering::Relaxed) + n >= max_pairs {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        r?;
+        if pairs.load(Ordering::Relaxed) >= max_pairs {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Local refinement at `b.fine` resolution within two coarse bins of each
@@ -561,6 +692,39 @@ fn obs_exp(b: &Bins, t: &[f64], tot: f64, a: &[usize], bs: &[usize]) -> (f64, f6
         e += t[x] * tb / tot.max(1.0);
     }
     (o, e)
+}
+
+/// Observed / expected trans contacts among a set of calls (one per
+/// chromosome, in `b.chroms` order), pooled over chromosomes: how strongly
+/// they cluster together. None with fewer than two calls.
+pub fn calls_enrichment(b: &Bins, calls: &[Option<(usize, usize)>]) -> Option<f64> {
+    let (t, tot) = trans_cov(b);
+    let nc = b.chroms.len();
+    let bins: Vec<Vec<usize>> = (0..nc)
+        .map(|ci| {
+            calls[ci]
+                .map(|(s, e)| {
+                    let (_, f, nb) = b.chroms[ci];
+                    let (lo, hi) = (s / b.size, (e.saturating_sub(1) / b.size).min(nb - 1));
+                    (lo..=hi).map(|x| f + x).collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    if bins.iter().filter(|x| !x.is_empty()).count() < 2 {
+        return None;
+    }
+    let (mut so, mut se) = (0f64, 0f64);
+    for ci in 0..nc {
+        if bins[ci].is_empty() {
+            continue;
+        }
+        let others: Vec<usize> = (0..nc).filter(|&cj| cj != ci).flat_map(|cj| bins[cj].iter().copied()).collect();
+        let (o, e) = obs_exp(b, &t, tot, &bins[ci], &others);
+        so += o;
+        se += e;
+    }
+    (se > 0.0).then(|| so / se)
 }
 
 /// `calls[i]`: the call (start, end) on chromosome i (in `b.chroms` order).
