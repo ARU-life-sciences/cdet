@@ -63,6 +63,7 @@ cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone librar
 | `PREFIX.families.tsv` | One row per satellite family: consensus length, arrays, total bp, sequences, largest array, identity, HOR arrays, consensus |
 | `PREFIX.hic.tsv` | With Hi-C, per chromosome: the satellite locus, the repeat locus and Hi-C's own locus, each with its trans enrichment against the other chromosomes' loci of the same kind; then the final call's source and interval, its distance from the Hi-C locus and whether they agree |
 | `PREFIX.monomers.tsv` | With `--monomers`: every monomer copy and its identity |
+| `PREFIX.log` | The run's record, timestamped: version and git commit, command line, host and LSF job, every setting, how chromosomes were chosen, each satellite family's score breakdown, repeat candidates per chromosome, the Hi-C search, each decision with its reason, a per-chromosome table of call, source, confidence and evidence, and the total time and peak memory. `-v` prints it to stderr as well; without it stderr has the main steps and decisions |
 
 Chromosomes are the sequences whose FASTA description names a chromosome (ToL INSDC files do), else those at least 2% of the longest; `--min-chrom` overrides.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Summarise a panel run: one row per genome from OUT/<id>.genome.tsv and
-OUT/<id>.centromeres.tsv (plus the Hi-C line of OUT/<id>.log if present).
+OUT/<id>.centromeres.tsv.
 
 usage: panel_summary.py PANEL.tsv OUT_DIR > results.tsv
 """

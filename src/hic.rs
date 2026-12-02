@@ -881,9 +881,7 @@ pub fn analyse(b: &Bins, calls: &[Option<(usize, usize)>]) -> HicResult {
     };
     let candidates = [search(false), search(true)];
     let scores: Vec<f64> = candidates.iter().map(|p| objective(p)).collect();
-    if std::env::var_os("CDET_DEBUG").is_some() {
-        eprintln!("hic\tsearch objective pooled {:.3} trimmed {:.3}", scores[0], scores[1]);
-    }
+    crate::log::detail_line(&format!("Hi-C search: objective {:.3} from pooled partners, {:.3} trimmed", scores[0], scores[1]));
     let pick = if scores[1] > scores[0] { 1 } else { 0 };
     let pred = candidates[pick].clone();
     let (mut po, mut pe) = (0f64, 0f64);
