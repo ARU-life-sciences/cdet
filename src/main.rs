@@ -305,6 +305,7 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
 
 /// One line per chromosome: the call and the evidence behind it.
 fn log_calls(c: &caller::Calls, seqs: &[mmsat::SeqInfo], r: &Report) {
+    let holo = c.holo_family.map(|f| (f, caller::holo_chroms(r, f, seqs.len())));
     detail!("per chromosome: name, length, call, interval, source, confidence, evidence, Hi-C peak, note");
     for cc in &c.chroms {
         let s = &seqs[cc.seq];
@@ -318,6 +319,13 @@ fn log_calls(c: &caller::Calls, seqs: &[mmsat::SeqInfo], r: &Report) {
                 format!("F{} {} bp unit, {} bp of satellite", a.family + 1, a.period(), l.sat_bp)
             }
             (_, Some((ratio, k))) => format!("repeat peak {} the next, {k} k-mers", if ratio.is_finite() { format!("{ratio:.1}x") } else { "alone, no".into() }),
+            (None, None) if c.class.starts_with("holocentric") => match &holo {
+                Some((f, hs)) => match &hs[cc.seq] {
+                    Some(h) => format!("F{} arrays: {}, {} bp over {:.2}-{:.2} Mb", f + 1, h.arrays, h.bp, h.first as f64 / 1e6, h.last as f64 / 1e6),
+                    None => format!("no F{} arrays", f + 1),
+                },
+                None => "clade prior".into(),
+            },
             _ => "-".into(),
         };
         let hic = cc.hic_peak.map(|(a, b)| format!("{:.2}-{:.2} Mb", a as f64 / 1e6, b as f64 / 1e6)).unwrap_or_else(|| "-".into());
@@ -599,6 +607,51 @@ fn call(a: &CallArgs) -> Result<()> {
         }
     }
 
+    // holocentric genomes: the dispersed family's arrays per chromosome
+    let holo = c.holo_family.map(|f| (f, caller::holo_chroms(&r, f, seqs.len())));
+    let prior_note = c.prior.filter(|(p, _)| p.holocentric()).map(|(p, n)| format!("clade prior {} ({n})", p.name()));
+    let holo_note = |seq: usize| -> String {
+        let mut parts = Vec::new();
+        if let Some((f, hs)) = &holo {
+            let unit = r.families[*f].consensus.len();
+            parts.push(match &hs[seq] {
+                Some(h) => format!(
+                    "holocentric: {} arrays of F{} ({unit} bp unit), {} bp, from {:.2} to {:.2} Mb ({:.0}% of the chromosome)",
+                    h.arrays,
+                    f + 1,
+                    h.bp,
+                    h.first as f64 / 1e6,
+                    h.last as f64 / 1e6,
+                    100.0 * (h.last - h.first) as f64 / seqs[seq].len.max(1) as f64
+                ),
+                None => format!("holocentric: no arrays of F{} on this chromosome", f + 1),
+            });
+        }
+        if let Some(p) = &prior_note {
+            parts.push(p.clone());
+        }
+        if parts.is_empty() { "-".into() } else { parts.join("; ") }
+    };
+    if let Some((f, hs)) = &holo {
+        let ff = &c.features[*f];
+        let on = hs.iter().enumerate().filter(|(i, h)| is_chrom[*i] && h.is_some()).count();
+        let n: usize = hs.iter().flatten().map(|h| h.arrays).sum();
+        let line = format!(
+            "F{}: {} bp unit; {} bp in {n} arrays on {on}/{} chromosomes; {:.1} loci per chromosome; {:.0}% in each chromosome's largest locus",
+            f + 1,
+            r.families[*f].consensus.len(),
+            ff.total_bp,
+            ff.chromosomes,
+            ff.loci_per_chrom,
+            100.0 * ff.concentration
+        );
+        info!("holocentric family {line}");
+        repeat_lines.push(format!("holocentric_family\t{line}"));
+        let mut bed = create(out, ".holocentromeres.bed")?;
+        for (i, a) in r.arrays.iter().enumerate().filter(|(_, a)| a.family == *f) {
+            writeln!(bed, "{}\t{}\t{}\tA{}_F{}\t{}\t{}", seqs[a.seq].name, a.start, a.end, i + 1, f + 1, (1000.0 * a.identity()).round() as u32, if a.strand { '+' } else { '-' })?;
+        }
+    }
     let mut w = create(out, ".centromeres.tsv")?;
     writeln!(
         w,
@@ -656,9 +709,21 @@ fn call(a: &CallArgs) -> Result<()> {
                     cc.alternatives
                 )?;
             }
+            None if c.class.starts_with("holocentric") => {
+                let (bp, fam, unit, source) = match &holo {
+                    Some((f, hs)) => (
+                        hs[cc.seq].as_ref().map_or(0, |h| h.bp),
+                        format!("F{}", f + 1),
+                        r.families[*f].consensus.len().to_string(),
+                        "satellite",
+                    ),
+                    None => (0, ".".into(), ".".into(), "prior"),
+                };
+                let hn = holo_note(cc.seq);
+                writeln!(w, "{}\t{}\tholocentric\t.\t.\t.\t{bp}\t{fam}\t{unit}\t.\t.\t.\t-\t{source}\t0\t0\t{extra}\t{hn}", s.name, s.len)?;
+            }
             None => {
-                let what = if c.class.starts_with("holocentric") { "holocentric" } else { "none" };
-                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{extra}\t{note}", s.name, s.len)?;
+                writeln!(w, "{}\t{}\tnone\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{extra}\t{note}", s.name, s.len)?;
             }
         }
     }

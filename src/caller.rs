@@ -154,6 +154,9 @@ pub struct Calls {
     pub prior: Option<(Prior, &'static str)>,
     pub features: Vec<FamilyFeatures>,
     pub centromeric: Vec<usize>,
+    /// in a holocentric genome, the dispersed satellite family taken for
+    /// its centromeric units (if any)
+    pub holo_family: Option<usize>,
     pub chroms: Vec<ChromCall>,
 }
 
@@ -279,7 +282,8 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
     // a dispersed family that outweighs the best concentrated one is the
     // centromeric satellite of a holocentric genome (Luzula's 124 bp unit,
     // 69 Mb in ~20 loci per chromosome, against a 5 Mb block satellite)
-    let holo = feats.iter().any(|f| holo_satellite(f) && f.total_bp >= 2 * best_bp);
+    let holo_family = feats.iter().filter(|f| holo_satellite(f) && f.total_bp >= 2 * best_bp).max_by_key(|f| f.total_bp).map(|f| f.family);
+    let holo = holo_family.is_some();
     let (class, confidence, sat) = match prior {
         Some((p, _)) if p.holocentric() => {
             let c = if holo { "holocentric (prior; satellite-based units)" } else { "holocentric (prior)" };
@@ -333,7 +337,8 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
             }
         })
         .collect();
-    Calls { class, confidence, prior, features: feats, centromeric, chroms }
+    let holo_family = if class.starts_with("holocentric") { holo_family } else { None };
+    Calls { class, confidence, prior, features: feats, centromeric, holo_family, chroms }
 }
 
 /// Which sequences are chromosomes: those whose FASTA description names a
@@ -494,6 +499,7 @@ pub fn integrate_repeats(c: &mut Calls, peaks: &[Vec<crate::repeats::Peak>], inf
         c.class = "transposon (concentrated repeat family; no satellite centromere)".into();
         c.confidence = Confidence::Medium;
         c.centromeric.clear();
+        c.holo_family = None;
     }
     format!("{why}; {}", if repeats_win { "repeat calls" } else { "satellite calls, repeats fill gaps" })
 }
@@ -622,4 +628,26 @@ mod tests {
         assert!(telomeric(&enc(b"TTAGGTTAGGTTAGG")));
         assert!(!telomeric(&enc(b"AAAACACTAACCAACCTTCTTCTTGCTTCTCAAAGCTTTCATGGTGTAGCCAAAG")));
     }
+}
+
+/// A holocentric family's arrays on one chromosome.
+pub struct HoloChrom {
+    pub arrays: usize,
+    pub bp: usize,
+    /// first array start and last array end
+    pub first: usize,
+    pub last: usize,
+}
+
+/// The arrays of `family` on each sequence.
+pub fn holo_chroms(r: &Report, family: usize, nseq: usize) -> Vec<Option<HoloChrom>> {
+    let mut v: Vec<Option<HoloChrom>> = (0..nseq).map(|_| None).collect();
+    for a in r.arrays.iter().filter(|a| a.family == family) {
+        let h = v[a.seq].get_or_insert(HoloChrom { arrays: 0, bp: 0, first: usize::MAX, last: 0 });
+        h.arrays += 1;
+        h.bp += a.len();
+        h.first = h.first.min(a.start);
+        h.last = h.last.max(a.end);
+    }
+    v
 }
