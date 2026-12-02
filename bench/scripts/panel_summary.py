@@ -14,7 +14,9 @@ def main():
     rows = list(csv.DictReader(open(panel), delimiter="\t"))
     cols = ["id", "species", "group", "class", "confidence", "called", "chromosomes", "satellite_class",
             "cen_family_len", "hic_contacts", "hic_satellite_call_OE", "hic_predicted_OE", "hic_end_OE",
-            "hic_held_out_OE", "hic_random_OE", "hic_held_out_at_ends", "hic_informative", "sources"]
+            "hic_held_out_OE", "hic_random_OE", "hic_held_out_at_ends", "hic_informative",
+            "repeat_kmers_chosen", "repeat_agreement", "repeat_at_ends", "repeat_informative", "hic_repeat_call_OE",
+            "repeat_decision", "sources"]
     print("\t".join(cols))
     for r in rows:
         g, fams = {}, []
@@ -45,10 +47,16 @@ def main():
         m = re.match(r"([\d.]+) \(sd [\d.]+, \d+ splits; random interior bins ([\d.]+); (\d+)% ", g.get("hic_held_out_enrichment", ""))
         held, rnd, at_ends = (m.group(1), m.group(2), m.group(3) + "%") if m else (".", ".", ".")
         informative = g.get("hic_informative", ".").split(" ")[0]
+        rm = re.match(r"(\d+) k-mers chosen per split; agreement on one place ([\d.]+) \(other k-mers ([\d.]+)\); (\d+)% of places at ends",
+                      g.get("repeat_held_out", ""))
+        rchosen, ragree, rends = (rm.group(1), f"{rm.group(2)} vs {rm.group(3)}", rm.group(4) + "%") if rm else (".", ".", ".")
+        rinf = g.get("repeat_informative", ".").split(" ")[0]
+        rdec = g.get("repeat_decision", ".")
         print("\t".join([r["id"], r["species"], r["group"], g.get("class", ""), g.get("confidence", ""),
                          g.get("called", ""), g.get("chromosomes", ""), g.get("satellite_class", ""), clen, contacts,
                          g.get("hic_satellite_call_enrichment", "."), g.get("hic_predicted_enrichment", "."),
                          g.get("hic_end_enrichment", "."), held, rnd, at_ends, informative,
+                         rchosen, ragree, rends, rinf, g.get("hic_repeat_call_enrichment", "."), rdec,
                          ",".join(f"{k}:{v}" for k, v in sorted(srcs.items()))]))
 
 

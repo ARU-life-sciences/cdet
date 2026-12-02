@@ -695,9 +695,9 @@ fn obs_exp(b: &Bins, t: &[f64], tot: f64, a: &[usize], bs: &[usize]) -> (f64, f6
 }
 
 /// Observed / expected trans contacts among a set of calls (one per
-/// chromosome, in `b.chroms` order), pooled over chromosomes: how strongly
-/// they cluster together. None with fewer than two calls.
-pub fn calls_enrichment(b: &Bins, calls: &[Option<(usize, usize)>]) -> Option<f64> {
+/// chromosome, in `b.chroms` order): pooled over chromosomes (None with
+/// fewer than two calls), and for each call against the others.
+pub fn calls_enrichment(b: &Bins, calls: &[Option<(usize, usize)>]) -> (Option<f64>, Vec<Option<f64>>) {
     let (t, tot) = trans_cov(b);
     let nc = b.chroms.len();
     let bins: Vec<Vec<usize>> = (0..nc)
@@ -711,8 +711,9 @@ pub fn calls_enrichment(b: &Bins, calls: &[Option<(usize, usize)>]) -> Option<f6
                 .unwrap_or_default()
         })
         .collect();
+    let mut per = vec![None; nc];
     if bins.iter().filter(|x| !x.is_empty()).count() < 2 {
-        return None;
+        return (None, per);
     }
     let (mut so, mut se) = (0f64, 0f64);
     for ci in 0..nc {
@@ -723,8 +724,9 @@ pub fn calls_enrichment(b: &Bins, calls: &[Option<(usize, usize)>]) -> Option<f6
         let (o, e) = obs_exp(b, &t, tot, &bins[ci], &others);
         so += o;
         se += e;
+        per[ci] = (e > 0.0).then(|| o / e);
     }
-    (se > 0.0).then(|| so / se)
+    ((se > 0.0).then(|| so / se), per)
 }
 
 /// `calls[i]`: the call (start, end) on chromosome i (in `b.chroms` order).

@@ -366,28 +366,10 @@ fn call(a: &CallArgs) -> Result<()> {
         let hr = hic::analyse(&bins, &calls);
         // array cores map poorly, so the Hi-C peak sits on their flanks
         let tol = (10 * hr.bin).max(1_000_000);
-        let mut w = create(out, ".hic.tsv")?;
-        writeln!(w, "#seq\tsat_start\tsat_end\tsat_enrichment\thic_start\thic_end\thic_enrichment\tdistance\tagree")?;
-        for (cc, h) in c.chroms.iter().zip(&hr.per_chrom) {
-            let (cs, ce) =
-                cc.locus.as_ref().map(|l| (l.start.to_string(), l.end.to_string())).unwrap_or((".".into(), ".".into()));
-            let ce_ = h.call_enrichment.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into());
-            let (ps, pe, pv) = h.predicted.unwrap_or((0, 0, 0.0));
-            let (dist, agree) = match &cc.locus {
-                Some(l) => {
-                    let d = if pe <= l.start {
-                        l.start - pe
-                    } else if ps >= l.end {
-                        ps - l.end
-                    } else {
-                        0
-                    };
-                    (d.to_string(), if d <= tol { "yes" } else { "no" })
-                }
-                None => (".".to_string(), "."),
-            };
-            writeln!(w, "{}\t{cs}\t{ce}\t{ce_}\t{ps}\t{pe}\t{pv:.2}\t{dist}\t{agree}", seqs[cc.seq].name)?;
-        }
+        // per chromosome: satellite call and its O/E, filled in below with
+        // the repeat call and its O/E, written once the calls are final
+        let sat_rows: Vec<(Option<(usize, usize)>, Option<f64>)> = calls.iter().zip(&hr.per_chrom).map(|(cl, h)| (*cl, h.call_enrichment)).collect();
+        let mut rep_rows: Vec<(Option<(usize, usize)>, Option<f64>)> = vec![(None, None); calls.len()];
         hic_lines.push(format!("hic_bin\t{}", hr.bin));
         hic_lines.push(format!(
             "hic_contacts\t{} ({} on chromosomes, {:.3} trans)",
@@ -423,7 +405,8 @@ fn call(a: &CallArgs) -> Result<()> {
         if let Some((peaks, rep_inf)) = &rep {
             let rcalls: Vec<Option<(usize, usize)>> =
                 c.chroms.iter().map(|cc| peaks[cc.seq].first().map(|p| (p.start, p.end))).collect();
-            let rep_oe = hic::calls_enrichment(&bins, &rcalls);
+            let (rep_oe, rep_per) = hic::calls_enrichment(&bins, &rcalls);
+            rep_rows = rcalls.iter().copied().zip(rep_per).collect();
             hic_lines.push(format!("hic_repeat_call_enrichment\t{}", rep_oe.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into())));
             let d = caller::integrate_repeats(&mut c, peaks, *rep_inf, informative.then_some((hr.call_enrichment, rep_oe)));
             repeat_lines.push(format!("repeat_decision\t{d}"));
@@ -432,18 +415,65 @@ fn call(a: &CallArgs) -> Result<()> {
                 rep_oe.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into())
             );
         }
-        caller::integrate_hic(&mut c, &pred, informative, tol);
+        let rtol = caller::repeat_hic_tol(hr.bin);
+        let rep_cluster = rep_rows.iter().any(|x| x.0.is_some()) && {
+            let rcalls: Vec<Option<(usize, usize)>> = rep_rows.iter().map(|x| x.0).collect();
+            caller::repeat_calls_cluster(hic::calls_enrichment(&bins, &rcalls).0, &hr.held_out)
+        };
+        if rep_rows.iter().any(|x| x.0.is_some()) {
+            hic_lines.push(format!("hic_repeat_calls_cluster\t{}", if rep_cluster { "yes" } else { "no" }));
+        }
+        caller::integrate_hic(&mut c, &pred, informative, tol, rtol, rep_cluster);
+        let mut w = create(out, ".hic.tsv")?;
+        writeln!(
+            w,
+            "#seq\tsat_start\tsat_end\tsat_enrichment\trepeat_start\trepeat_end\trepeat_enrichment\thic_start\thic_end\thic_enrichment\tcall_source\tcall_start\tcall_end\tdistance\tagree"
+        )?;
+        let iv = |x: Option<(usize, usize)>| x.map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((".".into(), ".".into()));
+        let num = |x: Option<f64>| x.map(|v| format!("{v:.2}")).unwrap_or_else(|| ".".into());
+        for (i, (cc, h)) in c.chroms.iter().zip(&hr.per_chrom).enumerate() {
+            let ((ss, se), so) = (iv(sat_rows[i].0), num(sat_rows[i].1));
+            let ((rs, re), ro) = (iv(rep_rows[i].0), num(rep_rows[i].1));
+            let (ps, pe, pv) = h.predicted.unwrap_or((0, 0, 0.0));
+            let (cs, ce) = iv(cc.locus.as_ref().map(|l| (l.start, l.end)));
+            let (dist, agree) = match &cc.locus {
+                Some(l) => {
+                    let d = if pe <= l.start {
+                        l.start - pe
+                    } else if ps >= l.end {
+                        ps - l.end
+                    } else {
+                        0
+                    };
+                    (d.to_string(), if d <= tol { "yes" } else { "no" })
+                }
+                None => (".".to_string(), "."),
+            };
+            writeln!(
+                w,
+                "{}\t{ss}\t{se}\t{so}\t{rs}\t{re}\t{ro}\t{ps}\t{pe}\t{pv:.2}\t{}\t{cs}\t{ce}\t{dist}\t{agree}",
+                seqs[cc.seq].name, cc.source
+            )?;
+        }
     }
 
     let mut w = create(out, ".centromeres.tsv")?;
     writeln!(
         w,
-        "#seq\tseq_len\tcall\tstart\tend\tlength\tsat_bp\tfamily\tperiod\thor_mult\thor_unit_bp\tidentity\tconfidence\tsource\talt_loci\tsecond_bp\tnote"
+        "#seq\tseq_len\tcall\tstart\tend\tlength\tsat_bp\tfamily\tperiod\thor_mult\thor_unit_bp\tidentity\tconfidence\tsource\talt_loci\tsecond_bp\trepeat_peak_ratio\trepeat_kmers\thic_start\thic_end\tnote"
     )?;
     let fam_of = |i: usize| format!("F{}", r.arrays[i].family + 1);
     for cc in &c.chroms {
         let s = &seqs[cc.seq];
         let conf = cc.confidence.map(|x| x.name()).unwrap_or("-");
+        // repeat peak strength and k-mers, Hi-C's own interval
+        let extra = format!(
+            "{}\t{}\t{}\t{}",
+            cc.repeat.map(|(r, _)| if r.is_finite() { format!("{r:.1}") } else { "only".into() }).unwrap_or_else(|| ".".into()),
+            cc.repeat.map(|(_, k)| k.to_string()).unwrap_or_else(|| ".".into()),
+            cc.hic_peak.map(|(a, _)| a.to_string()).unwrap_or_else(|| ".".into()),
+            cc.hic_peak.map(|(_, b)| b.to_string()).unwrap_or_else(|| ".".into())
+        );
         let note = if cc.note.is_empty() { "-" } else { cc.note.as_str() };
         match &cc.locus {
             Some(l) if !l.arrays.is_empty() => {
@@ -454,7 +484,7 @@ fn call(a: &CallArgs) -> Result<()> {
                 fams.dedup();
                 writeln!(
                     w,
-                    "{}\t{}\tcentromere\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{conf}\t{}\t{}\t{}\t{note}",
+                    "{}\t{}\tcentromere\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{conf}\t{}\t{}\t{}\t{extra}\t{note}",
                     s.name,
                     s.len,
                     l.start,
@@ -474,18 +504,19 @@ fn call(a: &CallArgs) -> Result<()> {
             Some(l) => {
                 writeln!(
                     w,
-                    "{}\t{}\tcentromere\t{}\t{}\t{}\t0\t.\t.\t.\t.\t.\t{conf}\t{}\t0\t0\t{note}",
+                    "{}\t{}\tcentromere\t{}\t{}\t{}\t0\t.\t.\t.\t.\t.\t{conf}\t{}\t{}\t0\t{extra}\t{note}",
                     s.name,
                     s.len,
                     l.start,
                     l.end,
                     l.end - l.start,
-                    cc.source
+                    cc.source,
+                    cc.alternatives
                 )?;
             }
             None => {
                 let what = if c.class.starts_with("holocentric") { "holocentric" } else { "none" };
-                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{note}", s.name, s.len)?;
+                writeln!(w, "{}\t{}\t{what}\t.\t.\t.\t0\t.\t.\t.\t.\t.\t-\t-\t0\t0\t{extra}\t{note}", s.name, s.len)?;
             }
         }
     }

@@ -136,8 +136,14 @@ pub struct ChromCall {
     pub second_bp: usize,
     /// all candidate loci, most satellite first
     pub candidates: Vec<Locus>,
-    /// evidence behind the call: "satellite", "satellite+hic", "hic"
+    /// evidence behind the call: "satellite", "repeats", either with
+    /// "+hic", or "hic"
     pub source: &'static str,
+    /// the repeat peak on this chromosome: its strength against the next
+    /// peak (infinite if alone) and its concentrated k-mers
+    pub repeat: Option<(f64, usize)>,
+    /// Hi-C's own centromere interval, when Hi-C is informative
+    pub hic_peak: Option<(usize, usize)>,
     pub note: String,
 }
 
@@ -321,6 +327,8 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
                 second_bp: second,
                 candidates,
                 source,
+                repeat: None,
+                hic_peak: None,
                 note: String::new(),
             }
         })
@@ -478,11 +486,8 @@ pub fn integrate_repeats(c: &mut Calls, peaks: &[Vec<crate::repeats::Peak>], inf
         cc.candidates = cands;
         cc.confidence = Some(if ratio >= 3.0 { Confidence::Medium } else { Confidence::Low });
         cc.source = "repeats";
-        cc.note = if ratio.is_finite() {
-            format!("repeat peak {ratio:.1}x the next on the chromosome; {} concentrated k-mers", p.kmers)
-        } else {
-            format!("the only repeat peak on the chromosome; {} concentrated k-mers", p.kmers)
-        };
+        cc.repeat = Some((ratio, p.kmers));
+        cc.note = String::new();
         used += 1;
     }
     if repeats_win && used > 0 {
@@ -493,11 +498,28 @@ pub fn integrate_repeats(c: &mut Calls, peaks: &[Vec<crate::repeats::Peak>], inf
     format!("{why}; {}", if repeats_win { "repeat calls" } else { "satellite calls, repeats fill gaps" })
 }
 
+/// Do the repeat calls cluster in Hi-C like centromeres? Their O/E over
+/// random interior bins must be at least half Hi-C's own held-out excess.
+/// Einkorn 4.5 of 5.7, Geum 4.0 of 2.4, Plecotus 0.45 of 0.75 pass; in
+/// Eisenia (satellite centromeres) the repeat loci barely cluster (0.12
+/// of 3.5), so Hi-C, not the repeat family, fills the gaps there.
+pub fn repeat_calls_cluster(repeat_oe: Option<f64>, held: &crate::hic::HeldOut) -> bool {
+    let Some(r) = repeat_oe else { return false };
+    let excess = held.enrichment - held.random;
+    excess > 0.0 && r - held.random >= 0.5 * excess
+}
+
+/// How close (bp) Hi-C's peak must be to a repeat locus to confirm it:
+/// repeat loci are megabases wide already, unlike satellite array cores.
+pub fn repeat_hic_tol(bin: usize) -> usize {
+    (2 * bin).max(2_000_000)
+}
+
 /// Folds Hi-C evidence into the calls. `pred[i]`: Hi-C-only centromere
 /// (start, end, O/E) for chromosome i (in `c.chroms` order); `tol`: how far
 /// (bp) a call may sit from the Hi-C peak and still agree (array cores map
 /// poorly, so the peak sits on their flanks).
-pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], informative: bool, tol: usize) {
+pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], informative: bool, tol: usize, rtol: usize, repeats_cluster: bool) {
     if !informative || c.class.starts_with("holocentric") {
         return;
     }
@@ -514,16 +536,17 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
     let repeats = c.class.starts_with("transposon");
     for (cc, p) in c.chroms.iter_mut().zip(pred) {
         let Some((ps, pe, oe)) = *p else { continue };
+        cc.hic_peak = Some((ps, pe));
         if satellite || repeats {
             // Hi-C confirms or chooses among repeat candidates; the repeat
             // locus stays the call (on Geum and Ailanthus it fits the
             // centromere better than the Hi-C peak, which sits on its flank)
             let from_repeats = cc.source == "repeats";
             let hic_locus = Locus { seq: cc.seq, start: ps, end: pe, sat_bp: 0, arrays: Vec::new() };
+            let tol = if from_repeats { rtol } else { tol };
             match &cc.locus {
                 Some(l) if dist(l, ps, pe) <= tol => {
                     if from_repeats {
-                        cc.note = format!("{}; Hi-C peak at {ps}-{pe}", cc.note);
                         cc.source = "repeats+hic";
                         cc.confidence = Some(Confidence::High);
                     } else {
@@ -534,7 +557,7 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
                 Some(_) => {
                     if let Some(alt) = cc.candidates.iter().skip(1).find(|l| dist(l, ps, pe) <= tol).cloned() {
                         if from_repeats {
-                            cc.note = format!("Hi-C chose another repeat candidate (Hi-C peak at {ps}-{pe})");
+                            cc.note = "Hi-C chose another repeat candidate".into();
                             cc.locus = Some(alt);
                             cc.source = "repeats+hic";
                         } else {
@@ -543,9 +566,15 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
                             cc.note = "Hi-C chose a smaller satellite locus".into();
                         }
                         cc.confidence = Some(Confidence::Medium);
+                    } else if from_repeats && !repeats_cluster {
+                        // the repeat loci do not cluster: Hi-C calls
+                        cc.note = format!("repeat locus {}-{} does not cluster in Hi-C", cc.locus.as_ref().map_or(0, |l| l.start), cc.locus.as_ref().map_or(0, |l| l.end));
+                        cc.locus = Some(hic_locus);
+                        cc.source = "hic";
+                        cc.confidence = Some(if oe >= HIC_INFORMATIVE { Confidence::Medium } else { Confidence::Low });
                     } else {
                         cc.confidence = Some(Confidence::Low);
-                        cc.note = format!("{}{}Hi-C peak at {ps}-{pe}", cc.note, if cc.note.is_empty() { "" } else { "; " });
+                        cc.note = "Hi-C peak elsewhere".into();
                     }
                 }
                 None => {
@@ -563,6 +592,13 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
     if !satellite && !repeats {
         c.class = "hic (centromere clustering; no satellite centromere)".into();
         c.confidence = Confidence::Medium;
+    } else {
+        // Hi-C confirming most calls makes the genome's class certain
+        let called = c.chroms.iter().filter(|x| x.locus.is_some()).count();
+        let confirmed = c.chroms.iter().filter(|x| x.source.ends_with("+hic")).count();
+        if called > 0 && confirmed * 4 >= called * 3 {
+            c.confidence = Confidence::High;
+        }
     }
 }
 
