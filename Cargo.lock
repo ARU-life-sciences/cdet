@@ -346,6 +346,8 @@ dependencies = [
 [[package]]
 name = "mmst"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f071c664bc37c2ad8bb19df192e7145f581a32e17fb6b95c96604be8db1160fe"
 dependencies = [
  "bzip2",
  "flate2",

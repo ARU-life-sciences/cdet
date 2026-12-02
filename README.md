@@ -19,11 +19,11 @@ FASTA may be plain, gzip, BGZF or zstd. Threads default to `$LSB_DJOB_NUMPROC`, 
 ## Build
 
 ```sh
-git clone … cdet && git clone … mmst   # side by side
+git clone https://github.com/ARU-life-sciences/cdet
 cd cdet && cargo build --release                             # target/release/cdet
 ```
 
-cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone library. The binary (`src/`) adds FASTA input via [mmft](https://docs.rs/mmft), the centromere caller and Hi-C. It needs [mmst](../mmst) (CRAM reading) checked out next to it until both are on crates.io. Release builds use fat LTO.
+cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone library. The binary (`src/`) adds FASTA input via [mmft](https://docs.rs/mmft), the centromere caller and Hi-C. CRAM, BAM and SAM come through [mmst](https://docs.rs/mmst). Release builds use fat LTO.
 
 ## How it works
 
@@ -98,6 +98,5 @@ Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures a
 | `mmsat/` | satellite engine library |
 | `src/` | `cdet` binary: `caller.rs`, `hic.rs`, `place.rs` (Hi-C read placer), `eval.rs` |
 | `bench/` | truth sets, comparator timings, ToL panel, scoring scripts |
-| `docs/` | scoping report (`cdet_scoping.pdf`), research notes |
 
 License: MIT.

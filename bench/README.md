@@ -45,7 +45,7 @@ The panel has no truth. It checks consistency:
 - `truth/*.bed`: BED6 + `kind`, no header: chrom, start (0-based), end, name, score 0, strand `.`, kind.
   Every chrom name exists in the manifest FASTA and every interval lies inside its sequence
   (checked by `scripts/build_truth.py`, which refuses to write otherwise).
-- `truth_raw/`: original downloads, described in `truth_raw/SOURCES.md`.
+- `truth_raw/`: original downloads, described in `truth_raw/SOURCES.md` (third-party files are not in the repository; that file says where to get each).
 - `scripts/build_truth.py`: rebuilds all truth BEDs from `truth_raw/`. Run from any directory other than
   `truth_raw` (openpyxl lives in user site-packages, so use `python3 -E -P`, not `-I`):
   `python3 -E -P scripts/build_truth.py $PWD /lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/assemblies $(dirname $(tol -f ddAraThal4))/GCA_933208065.1.fa.gz.fai`

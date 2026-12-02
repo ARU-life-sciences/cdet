@@ -1,5 +1,11 @@
 # Raw truth sources (downloaded 2026-11-30 during cdet scoping and benchmark build)
 
+Third-party files (journal supplements, database exports) are not in the
+repository: download each into this directory from the source below, then
+run `scripts/build_truth.py`. The files made here (`*_recalled_*`, the
+einkorn table transcribed from Ahmed et al. 2023 Supp Table 6) are included,
+as are the truth BEDs built from all of them (`bench/truth/`).
+
 | File | Source | Content |
 |---|---|---|
 | wlodzimierz2023_nature_arabidopsis_S3_cen178_arrays.xlsx | Wlodzimierz et al. 2023 Nature, 41586_2023_6062_MOESM5_ESM = Supp Table 3 (fetched 2026-11-30 18:15) | CEN178 array regions (chr, region, start, end, width), 66 A. thaliana accessions; Kew-1 rows name `ddAraThal4.1.primary.fa` (= ToL ddAraThal4.1, GCA_933208065.1) |
@@ -27,5 +33,5 @@ eichlerlab.gs.washington.edu/help/glogsdon/t2t_primates/frozen_repaired_assembli
 in the parent directory). For CHM13 itself a CDR set would have to be called (CDR-Finder or centrodip on the
 T2T ONT methylation).
 
-Not yet fetched (see docs/cdet_scoping.pdf, benchmark section): HG002 cenSat, P. falciparum 3D7, HGSVC3,
+Not yet fetched: HG002 cenSat, P. falciparum 3D7, HGSVC3,
 Drosophila CUT&Tag peaks, chicken GGswu, garlic, M. oryzae, Cryptococcus, C. elegans.

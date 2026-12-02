@@ -1,3 +1,12 @@
 /target
 /runs
 .claude/
+# kept local, not published: internal reports and the ToL farm census
+/docs/
+/bench/farm_census/
+# third-party raw truth files: download them as bench/truth_raw/SOURCES.md says
+/bench/truth_raw/*.xlsx
+/bench/truth_raw/*.tab
+/bench/truth_raw/*.gff3.gz
+/bench/truth_raw/cap_atlas_*.tsv
+/bench/truth_raw/chm13v2.0_censat_v2.1.bed
