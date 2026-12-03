@@ -19,7 +19,7 @@ anyhow = "1"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 mmft = { version = "0.6", default-features = false }
 rayon = "1.10"
-mmst = "0.2.1"
+mmst = "0.2.2"
 mmsat = { path = "mmsat", version = "0.1" }
 
 [profile.release]
