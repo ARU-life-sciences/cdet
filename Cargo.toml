@@ -9,7 +9,8 @@ edition = "2024"
 rust-version = "1.88"
 description = "Fast centromere detection for eukaryotic genome assemblies"
 license = "MIT"
-include = ["/src", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
+repository = "https://github.com/ARU-life-sciences/cdet"
+include = ["/src", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
 keywords = ["centromere", "genomics", "satellite", "hi-c", "bioinformatics"]
 categories = ["science", "command-line-utilities"]
 readme = "README.md"
@@ -26,3 +27,18 @@ mmsat = { path = "mmsat", version = "0.1" }
 lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
+
+# The profile that 'dist' builds release binaries with
+[profile.dist]
+inherits = "release"
+
+# Config for 'dist'
+[workspace.metadata.dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]

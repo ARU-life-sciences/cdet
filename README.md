@@ -16,6 +16,14 @@ cdet eval --truth T.bed --kinds array --calls out/ASM.centromeres.tsv
 
 FASTA may be plain, gzip, BGZF or zstd. Threads default to `$LSB_DJOB_NUMPROC`, else all cores (`-j`). `cdet <command> -h` lists every option.
 
+## Install
+
+Binaries for Linux (x86_64) and macOS are on the [releases page](https://github.com/ARU-life-sciences/cdet/releases). With Rust installed:
+
+```sh
+cargo install cdet
+```
+
 ## Build
 
 ```sh
