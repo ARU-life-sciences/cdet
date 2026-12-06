@@ -608,9 +608,246 @@ pub fn integrate_hic(c: &mut Calls, pred: &[Option<(usize, usize, f64)>], inform
     }
 }
 
+/// Least genome-wide CpG methylation for 5mC to be weighed: insects and
+/// many other invertebrates methylate few CpGs.
+pub const METH_MIN_GENOME: f64 = 0.10;
+/// Fewest calls per 5 kb bin (median over the chromosomes).
+pub const METH_MIN_BIN_CALLS: u64 = 5;
+/// A locus at least this much less methylated than its flanks counts as
+/// hypomethylated (donkey: centromeric arrays' median step 0.07, other
+/// arrays' -0.05).
+pub const METH_MIN_STEP: f64 = 0.05;
+/// How much more hypomethylated another candidate must be to replace a call.
+pub const METH_MARGIN: f64 = 0.05;
+/// Least excess over chance with which methylation must pick the call on
+/// chromosomes whose call is certain without it.
+pub const METH_MIN_AGREEMENT: f64 = 0.25;
+/// Fewest such chromosomes for that test.
+pub const METH_MIN_TESTED: usize = 3;
+
+/// Methylation checked against the calls that are certain without it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MethCheck {
+    pub genome_mean: f64,
+    pub median_bin_calls: u64,
+    /// chromosomes whose call is the largest satellite locus with high
+    /// confidence (and Hi-C agreeing, if given) and that have at least two
+    /// scored candidates
+    pub tested: usize,
+    /// of those, where the call is the most hypomethylated candidate
+    pub agree: usize,
+    /// agreement expected by chance (mean of 1 / scored candidates)
+    pub chance: f64,
+}
+
+/// The candidate a call is, if it is one.
+fn call_index(cc: &ChromCall) -> Option<usize> {
+    let l = cc.locus.as_ref()?;
+    cc.candidates.iter().position(|x| x.start == l.start && x.end == l.end)
+}
+
+/// The scored candidate with the largest step, and how many were scored.
+fn best_step(steps: &[Option<crate::meth::LocusMeth>]) -> Option<(usize, usize)> {
+    let scored = steps.iter().filter(|s| s.is_some()).count();
+    steps.iter().enumerate().filter_map(|(i, s)| s.map(|v| (i, v.step))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| (i, scored))
+}
+
+/// Tests methylation on the chromosomes whose call is certain without it.
+/// `steps[i][j]`: methylation of `c.chroms[i].candidates[j]` (None: too few calls).
+pub fn meth_check(c: &Calls, steps: &[Vec<Option<crate::meth::LocusMeth>>], genome_mean: f64, median_bin_calls: u64) -> MethCheck {
+    let mut m = MethCheck { genome_mean, median_bin_calls, ..Default::default() };
+    if c.class != "satellite" {
+        return m;
+    }
+    let mut chance = 0.0;
+    for (cc, st) in c.chroms.iter().zip(steps) {
+        let certain = cc.confidence == Some(Confidence::High) && call_index(cc) == Some(0) && matches!(cc.source, "satellite" | "satellite+hic");
+        if let (true, Some((best, scored))) = (certain, best_step(st))
+            && scored >= 2
+            && st[0].is_some()
+        {
+            m.tested += 1;
+            m.agree += usize::from(best == 0);
+            chance += 1.0 / scored as f64;
+        }
+    }
+    m.chance = if m.tested > 0 { chance / m.tested as f64 } else { 0.0 };
+    m
+}
+
+/// Whether methylation can be trusted to choose among satellite loci, and why.
+pub fn meth_informative(m: &MethCheck) -> (bool, String) {
+    let rate = if m.tested > 0 { m.agree as f64 / m.tested as f64 } else { 0.0 };
+    if m.median_bin_calls < METH_MIN_BIN_CALLS {
+        (false, format!("too few calls ({} per 5 kb bin)", m.median_bin_calls))
+    } else if m.genome_mean.is_nan() || m.genome_mean < METH_MIN_GENOME {
+        (false, format!("little CpG methylation (genome mean {:.3})", m.genome_mean))
+    } else if m.tested < METH_MIN_TESTED {
+        (false, format!("not testable: {} chromosomes with a certain call among several scored candidates", m.tested))
+    } else if rate - m.chance < METH_MIN_AGREEMENT {
+        (false, format!("does not pick the certain calls ({}/{}, chance {:.2})", m.agree, m.tested, m.chance))
+    } else {
+        (true, format!("picks the certain calls on {}/{} chromosomes (chance {:.2})", m.agree, m.tested, m.chance))
+    }
+}
+
+/// Folds methylation into satellite calls (`steps` as for [`meth_check`]).
+/// Where satellite size alone made the call (source "satellite"), the
+/// candidate with the largest step replaces it if that step is at least
+/// [`METH_MIN_STEP`], exceeds the call's by [`METH_MARGIN`], and the
+/// candidate is also less methylated inside: both measures must agree when
+/// methylation goes against size (on the donkey, a subtelomeric locus with
+/// unusually methylated flanks had the larger step but not the lower
+/// methylation). Where Hi-C chose a smaller
+/// locus over the largest, methylation siding with the largest by the
+/// margin restores it (two lines of evidence against one). Calls that
+/// satellite size and Hi-C agree on are never moved. Agreement adds
+/// "+meth" to the source. Returns what was decided per chromosome.
+pub fn integrate_meth(c: &mut Calls, steps: &[Vec<Option<crate::meth::LocusMeth>>], informative: bool) -> Vec<&'static str> {
+    let mut out = vec!["-"; c.chroms.len()];
+    if c.class != "satellite" {
+        return out;
+    }
+    for ((cc, st), dec) in c.chroms.iter_mut().zip(steps).zip(out.iter_mut()) {
+        let (Some(cur), Some((best, scored))) = (call_index(cc), best_step(st)) else { continue };
+        let (cm, bm) = (st[cur], st[best]);
+        let (cs, bs) = (cm.map(|x| x.step), bm.map_or(f64::NAN, |x| x.step));
+        let hypo = bs >= METH_MIN_STEP;
+        if best == cur || cs.is_some_and(|x| (bs - x).abs() < 1e-12) {
+            *dec = if hypo { "agrees" } else { "not hypomethylated" };
+            if hypo && informative {
+                match cc.source {
+                    "satellite" => {
+                        cc.source = "satellite+meth";
+                        if scored >= 2 && cc.confidence == Some(Confidence::Low) {
+                            cc.confidence = Some(Confidence::Medium);
+                        }
+                    }
+                    "satellite+hic" => cc.source = "satellite+hic+meth",
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let margin = cs.is_some_and(|x| bs - x >= METH_MARGIN);
+        let lower = matches!((cm, bm), (Some(x), Some(y)) if y.inside < x.inside);
+        *dec = "disagrees";
+        if !informative || !hypo || !margin {
+            continue;
+        }
+        let why = format!(
+            "step {bs:.2} against {:.2}, inside {:.2} against {:.2}",
+            cs.unwrap_or(f64::NAN),
+            bm.map_or(f64::NAN, |x| x.inside),
+            cm.map_or(f64::NAN, |x| x.inside)
+        );
+        match cc.source {
+            "satellite" if lower => {
+                cc.locus = Some(cc.candidates[best].clone());
+                cc.source = "satellite+meth";
+                cc.confidence = Some(Confidence::Low);
+                cc.note = format!("methylation chose another satellite locus ({why})");
+                *dec = "chose";
+            }
+            "satellite+hic" if cur != 0 && best == 0 => {
+                cc.locus = Some(cc.candidates[0].clone());
+                cc.source = "satellite+meth";
+                cc.confidence = Some(Confidence::Medium);
+                cc.note = format!("methylation sides with the largest satellite locus against Hi-C ({why})");
+                *dec = "restored";
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locus(start: usize, end: usize) -> Locus {
+        Locus { seq: 0, start, end, sat_bp: end - start, arrays: Vec::new() }
+    }
+
+    fn chrom(cands: &[(usize, usize)], call: usize, source: &'static str, conf: Confidence) -> ChromCall {
+        let candidates: Vec<Locus> = cands.iter().map(|&(a, b)| locus(a, b)).collect();
+        ChromCall {
+            seq: 0,
+            locus: Some(candidates[call].clone()),
+            confidence: Some(conf),
+            alternatives: candidates.len() - 1,
+            second_bp: 0,
+            candidates,
+            source,
+            repeat: None,
+            hic_peak: None,
+            note: String::new(),
+        }
+    }
+
+    /// A locus scored with flanks at 0.6.
+    fn lm(step: f64) -> Option<crate::meth::LocusMeth> {
+        Some(crate::meth::LocusMeth { inside: 0.6 - step, flank: 0.6, step, calls: 1000 })
+    }
+
+    fn calls(chroms: Vec<ChromCall>) -> Calls {
+        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), holo_family: None, chroms }
+    }
+
+    #[test]
+    fn meth_chooses_restores_and_keeps() {
+        let two = [(0, 100), (500, 600)];
+        let mut c = calls(vec![
+            chrom(&two, 0, "satellite", Confidence::Low),     // methylation prefers 1: chosen
+            chrom(&two, 1, "satellite+hic", Confidence::Medium), // Hi-C chose the smaller; methylation the largest: restored
+            chrom(&two, 0, "satellite+hic", Confidence::High),   // certain: never moved
+            chrom(&two, 0, "satellite", Confidence::Low),     // within the margin: kept
+            chrom(&two, 0, "satellite", Confidence::Low),     // agrees: confirmed
+        ]);
+        let steps = vec![
+            vec![lm(0.01), lm(0.12)],
+            vec![lm(0.15), lm(0.02)],
+            vec![lm(0.01), lm(0.30)],
+            vec![lm(0.04), lm(0.08)],
+            vec![lm(0.10), lm(0.02)],
+            // larger step but more methylated inside (flanks unusually high): kept
+            vec![lm(0.10), Some(crate::meth::LocusMeth { inside: 0.58, flank: 0.78, step: 0.20, calls: 1000 })],
+        ];
+        c.chroms.push(chrom(&two, 0, "satellite", Confidence::Low));
+        let d = integrate_meth(&mut c, &steps, true);
+        assert_eq!(d, vec!["chose", "restored", "disagrees", "disagrees", "agrees", "disagrees"]);
+        assert_eq!(c.chroms[5].locus.as_ref().unwrap().start, 0);
+        assert_eq!(c.chroms[0].locus.as_ref().unwrap().start, 500);
+        assert_eq!(c.chroms[0].source, "satellite+meth");
+        assert_eq!(c.chroms[1].locus.as_ref().unwrap().start, 0);
+        assert_eq!(c.chroms[2].locus.as_ref().unwrap().start, 0);
+        assert_eq!(c.chroms[2].source, "satellite+hic");
+        assert_eq!(c.chroms[3].locus.as_ref().unwrap().start, 0);
+        assert_eq!(c.chroms[4].source, "satellite+meth");
+        assert_eq!(c.chroms[4].confidence, Some(Confidence::Medium));
+        // not informative: decisions reported, nothing changed
+        let mut c2 = calls(vec![chrom(&two, 0, "satellite", Confidence::Low)]);
+        assert_eq!(integrate_meth(&mut c2, &steps[..1], false), vec!["disagrees"]);
+        assert_eq!(c2.chroms[0].locus.as_ref().unwrap().start, 0);
+        assert_eq!(c2.chroms[0].source, "satellite");
+    }
+
+    #[test]
+    fn meth_informative_from_certain_calls() {
+        let three = [(0, 100), (500, 600), (900, 1000)];
+        let ch: Vec<ChromCall> = (0..4).map(|_| chrom(&three, 0, "satellite+hic", Confidence::High)).collect();
+        let c = calls(ch);
+        let good: Vec<Vec<Option<crate::meth::LocusMeth>>> = (0..4).map(|i| vec![lm(0.1), lm(if i == 3 { 0.2 } else { 0.0 }), None]).collect();
+        let m = meth_check(&c, &good, 0.6, 50);
+        assert_eq!((m.tested, m.agree), (4, 3));
+        assert!((m.chance - 0.5).abs() < 1e-9);
+        assert!(meth_informative(&m).0);
+        let bad: Vec<Vec<Option<crate::meth::LocusMeth>>> = (0..4).map(|i| vec![lm(0.1), lm(if i < 2 { 0.2 } else { 0.0 }), None]).collect();
+        assert!(!meth_informative(&meth_check(&c, &bad, 0.6, 50)).0);
+        assert!(!meth_informative(&meth_check(&c, &good, 0.02, 50)).0, "insect-like methylation");
+        assert!(!meth_informative(&meth_check(&c, &good, 0.6, 2)).0, "too thin");
+    }
 
     #[test]
     fn clade_prior() {

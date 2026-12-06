@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `cdet call --meth`: CpG methylation (5mC) from aligned reads with MM/ML (CRAM, BAM or SAM) or per-CpG tables (modkit bedMethyl, pb-CpG-tools, bedGraph). Scores each candidate locus against its flanks, tests methylation per genome on the calls that are certain without it, and if trusted chooses among satellite loci; reports each call's methylation core in `PREFIX.meth.tsv`. `--meth-mapq` sets the MAPQ floor.
+
 ## 0.1.0 (Heteromera)
 
 First release of `cdet` and of `mmsat`, its satellite engine.

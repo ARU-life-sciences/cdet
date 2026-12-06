@@ -2,6 +2,7 @@ mod caller;
 mod eval;
 mod hic;
 mod log;
+mod meth;
 mod repeats;
 
 use log::{detail, info};
@@ -33,6 +34,24 @@ enum Cmd {
     Eval(EvalArgs),
     /// Experimental: interspersed repeats concentrated in one locus per chromosome
     Repeats(RepeatsArgs),
+    /// CpG methylation in 5 kb bins from aligned reads with MM/ML (for checks)
+    #[command(hide = true)]
+    MethBins(MethBinsArgs),
+}
+
+#[derive(Args)]
+struct MethBinsArgs {
+    /// Aligned reads with MM/ML (CRAM, BAM or SAM)
+    reads: PathBuf,
+    /// Assembly (the reference for CRAM)
+    #[arg(long, default_value = "-")]
+    fasta: PathBuf,
+    /// Minimum MAPQ
+    #[arg(long, default_value_t = 0)]
+    mapq: u8,
+    /// Threads (default: $LSB_DJOB_NUMPROC, else all cores)
+    #[arg(short = 'j', long)]
+    threads: Option<usize>,
 }
 
 #[derive(Args)]
@@ -178,6 +197,16 @@ struct CallArgs {
     /// Skip the scan for a centromeric repeat (transposon) family
     #[arg(long)]
     no_repeats: bool,
+    /// CpG methylation (5mC): aligned reads carrying MM/ML (CRAM, BAM or SAM;
+    /// sequence names as in the assembly), or per-CpG methylation named
+    /// .bed/.bedmethyl (modkit pileup, pb-CpG-tools) or .bedgraph/.bg, plain
+    /// or .gz. Chooses among satellite loci and finds each call's core:
+    /// writes PREFIX.meth.tsv
+    #[arg(long)]
+    meth: Option<PathBuf>,
+    /// With --meth reads: minimum MAPQ
+    #[arg(long, default_value_t = 0)]
+    meth_mapq: u8,
 }
 
 #[derive(Args)]
@@ -607,6 +636,12 @@ fn call(a: &CallArgs) -> Result<()> {
         }
     }
 
+    // CpG methylation: choose among satellite loci, find each call's core
+    let mut meth_lines: Vec<String> = Vec::new();
+    if let Some(mp) = &a.meth {
+        meth_lines = methylation(mp, a, &r, &seqs, &is_chrom, &mut c)?;
+    }
+
     // holocentric genomes: the dispersed family's arrays per chromosome
     let holo = c.holo_family.map(|f| (f, caller::holo_chroms(&r, f, seqs.len())));
     let prior_note = c.prior.filter(|(p, _)| p.holocentric()).map(|(p, n)| format!("clade prior {} ({n})", p.name()));
@@ -745,7 +780,7 @@ fn call(a: &CallArgs) -> Result<()> {
             c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
         }
     )?;
-    for l in repeat_lines.iter().chain(&hic_lines) {
+    for l in repeat_lines.iter().chain(&hic_lines).chain(&meth_lines) {
         writeln!(g, "{l}")?;
     }
     writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded")?;
@@ -780,8 +815,99 @@ fn call(a: &CallArgs) -> Result<()> {
         c.chroms.len(),
         if sources.is_empty() { "-".into() } else { sources.join(", ") }
     );
-    info!("outputs: {}.{{centromeres,genome,arrays,families{}}}.tsv and .log", out.display(), if a.hic.is_some() || !a.hic_reads.is_empty() { ",hic" } else { "" });
+    info!(
+        "outputs: {}.{{centromeres,genome,arrays,families{}{}}}.tsv and .log",
+        out.display(),
+        if a.hic.is_some() || !a.hic_reads.is_empty() { ",hic" } else { "" },
+        if a.meth.is_some() { ",meth" } else { "" }
+    );
     end_log(t0);
+    Ok(())
+}
+
+/// Loads 5mC, scores every candidate locus (flank - inside methylation),
+/// tests methylation on the calls that are certain without it, folds it
+/// into the calls, and writes PREFIX.meth.tsv. Returns the genome.tsv lines.
+fn methylation(path: &Path, a: &CallArgs, r: &Report, seqs: &[mmsat::SeqInfo], is_chrom: &[bool], c: &mut caller::Calls) -> Result<Vec<String>> {
+    let tm = Instant::now();
+    let (mb, ms) = meth::load(path, &a.common.fasta, seqs, a.meth_mapq)?;
+    info!("5mC: {} in {:.1}s", ms.summary, tm.elapsed().as_secs_f64());
+    let mask = meth::array_mask(&r.arrays, seqs);
+    let (ncalls, gmean) = mb.genome(is_chrom);
+    let mbc = mb.median_bin_calls(is_chrom);
+    // a satellite locus is scored over its arrays, any other over its span
+    let score = |l: &caller::Locus| -> Option<meth::LocusMeth> {
+        let iv: Vec<(usize, usize)> = if l.arrays.is_empty() { vec![(l.start, l.end)] } else { l.arrays.iter().map(|&i| (r.arrays[i].start, r.arrays[i].end)).collect() };
+        mb.locus(l.seq, (l.start, l.end), &iv, &mask[l.seq])
+    };
+    let steps: Vec<Vec<Option<meth::LocusMeth>>> = c.chroms.iter().map(|cc| cc.candidates.iter().map(|l| score(l)).collect()).collect();
+    let check = caller::meth_check(c, &steps, gmean, mbc);
+    let (informative, why) = caller::meth_informative(&check);
+    let before: Vec<Option<(usize, usize)>> = c.chroms.iter().map(|cc| cc.locus.as_ref().map(|l| (l.start, l.end))).collect();
+    let dec = caller::integrate_meth(c, &steps, informative);
+    let changed = c.chroms.iter().zip(&before).filter(|(cc, b)| cc.locus.as_ref().map(|l| (l.start, l.end)) != **b).count();
+    info!(
+        "5mC: genome mean {gmean:.3}, median {mbc} calls per 5 kb bin; informative: {} ({why}); {changed} calls moved",
+        if informative { "yes" } else { "no" }
+    );
+    let mut w = create(&a.common.out, ".meth.tsv")?;
+    writeln!(
+        w,
+        "#seq\tcall_start\tcall_end\tsource\tdecision\tinside\tflank\tstep\tcalls\tcandidates\tscored\tbest_start\tbest_end\tbest_step\tcore_start\tcore_end\tcore_depth\ttop_dip_start\ttop_dip_end\ttop_dip_depth"
+    )?;
+    let f3 = |x: Option<f64>| x.map(|v| format!("{v:.3}")).unwrap_or_else(|| ".".into());
+    for ((cc, st), d) in c.chroms.iter().zip(&steps).zip(&dec) {
+        let name = &seqs[cc.seq].name;
+        let (cs, ce) = cc.locus.as_ref().map(|l| (l.start.to_string(), l.end.to_string())).unwrap_or((".".into(), ".".into()));
+        let lm = cc.locus.as_ref().and_then(|l| score(l));
+        let best = st.iter().enumerate().filter_map(|(i, s)| s.map(|v| (i, v.step))).max_by(|x, y| x.1.total_cmp(&y.1));
+        let (bs, be, bv) = match best {
+            Some((i, v)) => (cc.candidates[i].start.to_string(), cc.candidates[i].end.to_string(), format!("{v:.3}")),
+            None => (".".into(), ".".into(), ".".into()),
+        };
+        let core = cc.locus.as_ref().and_then(|l| mb.dip(cc.seq, l.start, l.end));
+        let top = mb.dip(cc.seq, 0, seqs[cc.seq].len);
+        let dip = |x: Option<meth::Dip>| x.map(|d| format!("{}\t{}\t{:.3}", d.start, d.end, d.depth)).unwrap_or_else(|| ".\t.\t.".into());
+        writeln!(
+            w,
+            "{name}\t{cs}\t{ce}\t{}\t{d}\t{}\t{}\t{}\t{}\t{}\t{}\t{bs}\t{be}\t{bv}\t{}\t{}",
+            cc.source,
+            f3(lm.map(|x| x.inside)),
+            f3(lm.map(|x| x.flank)),
+            f3(lm.map(|x| x.step)),
+            lm.map_or(0, |x| x.calls),
+            cc.candidates.len(),
+            st.iter().filter(|x| x.is_some()).count(),
+            dip(core),
+            dip(top)
+        )?;
+    }
+    Ok(vec![
+        format!("meth_input\t{}", ms.summary),
+        format!("meth_genome_mean\t{gmean:.3} ({ncalls} calls on chromosomes; median {mbc} per 5 kb bin)"),
+        format!("meth_certain_calls\t{}/{} picked (chance {:.2})", check.agree, check.tested, check.chance),
+        format!("meth_informative\t{} ({why})", if informative { "yes" } else { "no" }),
+        format!("meth_moved\t{changed}"),
+    ])
+}
+
+/// `cdet meth-bins`: the 5 kb bins `--meth` works on, for every sequence
+/// in the alignment header (contig, start, end, calls, mean methylation).
+fn meth_bins(a: &MethBinsArgs) -> Result<()> {
+    use mmst::Source;
+    rayon::ThreadPoolBuilder::new().num_threads(threads(a.threads)).build_global()?;
+    let seqs: Vec<mmsat::SeqInfo> =
+        mmst::open(&a.reads)?.header().refs.iter().map(|(n, l)| mmsat::SeqInfo { name: n.clone(), len: *l as usize }).collect();
+    let (b, st) = meth::load(&a.reads, &a.fasta, &seqs, a.mapq)?;
+    eprintln!("cdet meth-bins: {}", st.summary);
+    let mut w = BufWriter::new(std::io::stdout().lock());
+    writeln!(w, "#contig\tstart\tend\tcalls\tmean_p")?;
+    for (i, s) in seqs.iter().enumerate() {
+        for (j, (n, m)) in b.bins(i).enumerate() {
+            let mp = if n > 0 { format!("{:.4}", m / n as f64) } else { "NA".into() };
+            writeln!(w, "{}\t{}\t{}\t{n}\t{mp}", s.name, j * meth::BIN, ((j + 1) * meth::BIN).min(s.len))?;
+        }
+    }
     Ok(())
 }
 
@@ -890,6 +1016,7 @@ fn main() -> Result<()> {
         Cmd::Call(a) => call(a),
         Cmd::Arrays(a) => arrays(a),
         Cmd::Repeats(a) => repeat_scan(a),
+        Cmd::MethBins(a) => meth_bins(a),
         Cmd::Eval(e) => {
             anyhow::ensure!(e.calls.is_some() || e.arrays.is_some(), "give --calls and/or --arrays");
             if let Some(a) = &e.arrays {
