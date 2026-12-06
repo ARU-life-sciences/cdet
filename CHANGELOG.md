@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (Poecilolepis)
 
 - `cdet call --meth`: CpG methylation (5mC) from aligned reads with MM/ML (CRAM, BAM or SAM) or per-CpG tables (modkit bedMethyl, pb-CpG-tools, bedGraph). Scores each candidate locus against its flanks, tests methylation per genome on the calls that are certain without it, and if trusted chooses among satellite loci; reports each call's methylation core in `PREFIX.meth.tsv`. `--meth-mapq` sets the MAPQ floor.
+- `--meth` changes few calls so far: in the donkey (one mule HiFi cell) 13 -> 15 of 31 CENP-A domains with Hi-C and 14 -> 15 without, measured on the genome its rules were tuned on. It cannot reach satellite-free centromeres, the public CHM13 CpG track fails its test, and it is untested on plants. The README's Limits section has the caveats.
 
 ## 0.1.0 (Heteromera)
 
