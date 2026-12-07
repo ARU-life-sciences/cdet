@@ -19,7 +19,7 @@ readme = "README.md"
 anyhow = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
-mmft = { version = "0.6", default-features = false }
+mmft = { version = "0.7", default-features = false }
 rayon = "1.10"
 mmst = "0.2.2"
 mmsat = { path = "mmsat", version = "0.1" }

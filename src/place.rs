@@ -170,7 +170,7 @@ impl Placer {
         };
         while let Some(rec) = rd.next()? {
             let codes: Vec<u8> =
-                rec.seq.iter().filter(|&&c| c != b'\n' && c != b'\r').map(|&c| ENC[c as usize]).collect();
+                rec.raw.iter().filter(|&&c| c != b'\n' && c != b'\r').map(|&c| ENC[c as usize]).collect();
             offsets.push(total);
             batch_bp += codes.len();
             batch.push((total, codes));

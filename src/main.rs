@@ -405,7 +405,7 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
     while let Some(rec) = rd.next()? {
         let name = String::from_utf8_lossy(rec.id()).into_owned();
         descs.push(rec.desc().map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default());
-        let s = Sequence::from_lines(name, rec.seq, rec.seq_len());
+        let s = Sequence::from_lines(name, rec.raw, rec.seq_len());
         batch_bp += s.len();
         total += s.len();
         batch.push(s);
@@ -932,7 +932,7 @@ fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
     while let Some(rec) = rd.next()? {
         let name = String::from_utf8_lossy(rec.id()).into_owned();
         descs.push(rec.desc().map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default());
-        let s = Sequence::from_lines(name.clone(), rec.seq, rec.seq_len());
+        let s = Sequence::from_lines(name.clone(), rec.raw, rec.seq_len());
         seqs.push(mmsat::SeqInfo { name, len: s.len() });
         batch_bp += s.len();
         batch.push(((seqs.len() - 1) as u32, s));
