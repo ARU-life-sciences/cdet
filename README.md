@@ -33,11 +33,11 @@ git clone https://github.com/ARU-life-sciences/cdet
 cd cdet && cargo build --release                             # target/release/cdet
 ```
 
-cdet is a Cargo workspace. `mmsat/` is the satellite engine, a standalone library. The binary (`src/`) adds FASTA input via [mmft](https://docs.rs/mmft), the centromere caller and Hi-C. CRAM, BAM and SAM come through [mmst](https://docs.rs/mmst). Release builds use fat LTO.
+The satellite engine is [mmsat](https://docs.rs/mmsat), a standalone library with its own repository. The binary (`src/`) adds FASTA input via [mmft](https://docs.rs/mmft), the centromere caller and Hi-C. CRAM, BAM and SAM come through [mmst](https://docs.rs/mmst). Release builds use fat LTO.
 
 ## How it works
 
-1. **Satellite arrays** ([mmsat](mmsat/README.md)):
+1. **Satellite arrays** ([mmsat](https://docs.rs/mmsat)):
    - one k-mer pass finds regions where k-mers recur nearby;
    - periods come from recurrence distances;
    - a de Bruijn cycle seeds each monomer consensus, which star-alignment voting then polishes;
@@ -116,7 +116,6 @@ Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures a
 
 | Path | |
 |---|---|
-| `mmsat/` | satellite engine library |
 | `src/` | `cdet` binary: `caller.rs`, `hic.rs`, `place.rs` (Hi-C read placer), `eval.rs` |
 | `bench/` | truth sets, comparator timings, ToL panel, scoring scripts |
 
