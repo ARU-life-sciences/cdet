@@ -192,6 +192,10 @@ Outputs under `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/comparators/
 the original R TRASH (`TRASH_run.sh`, github.com/vlothec/TRASH), not TRASH_2. Its parallel unit is one sequence per
 core, so it ran with 5 cores (5 chromosomes) and `--rmtemp`. FasTAN 0.8 needs a GDB for `-m`/`-p`, so each run is
 `FAtoGDB` (fastga/1.2-c1) then `FasTAN -vamp -T2`; outputs are `.1aln`, `.1ano` and a BED made with `ano2bed.awk`.
+FasTAN 0.8 ends every mask one unit short: its `.1ano` takes the end of the second-last copy, not the last (fixed
+upstream in FASTAN 843d0ed, after 0.8; mmsat's `docs/notes/comparator_bugs.md`, F1). So these BEDs miss each array's
+last unit, from 20 bp at a 20 bp period to 2 kb at 2 kb. Starts, timings and which arrays are found are unaffected;
+nothing cdet reports uses the ends.
 
 cdet rows time a frozen copy of the build of 2026-11-30 19:07 (`comparators/cdet/bin/cdet-0.1.0-7175663`) running
 `cdet call -j 2`, in the same `yesterday` queue as FasTAN, so threads match. Nodes may still differ between jobs.

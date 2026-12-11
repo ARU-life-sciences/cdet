@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- mmsat now has its own repository (github.com/ARU-life-sciences/mmsat). cdet uses mmsat 0.2.1 from crates.io, which fixes a panic with a small `--min-len` (7 of 396 planted short-period cases crashed at `--min-len 10`). On the 16 benchmark genomes cdet's calls, genome summaries and families are identical to those with mmsat 0.1.
+- `PREFIX.arrays.tsv` has a new last column, `detector`: `satellite` for the k-mer scan, `diverged` for arrays found with `--diverged`.
+- `--trim-ends` (opt-in): trims each array's first and last copies to where they stop matching the consensus, instead of letting the ends run up to one period into the flanks. On the benchmark it costs no time, gives 2-13% fewer arrays and moves centromere edges by a median of 48 bp; no hit or class changes, and scores move only in the third decimal.
+- `--diverged` (opt-in): also runs mmsat's neighbour-copy detector for arrays whose copies have diverged too far for the k-mer scan; those of at least `--min-len` are kept. On the benchmark it changes no hit or class, raises Mo17 array recall from 0.552 to 0.561, lowers the confidence of two calls (Kew-1 OW119599.1, Juncus OX326983.1), and makes runs about 4.5x slower (einkorn 15 min to over an hour).
+- bench: FasTAN 0.8 ends every mask one unit short (fixed upstream after 0.8), so the FasTAN comparator BEDs miss each array's last unit; starts, timings and which arrays are found are unaffected.
+
 ## 0.2.0 (Poecilolepis)
 
 - `cdet call --meth`: CpG methylation (5mC) from aligned reads with MM/ML (CRAM, BAM or SAM) or per-CpG tables (modkit bedMethyl, pb-CpG-tools, bedGraph). Scores each candidate locus against its flanks, tests methylation per genome on the calls that are certain without it, and if trusted chooses among satellite loci; reports each call's methylation core in `PREFIX.meth.tsv`. `--meth-mapq` sets the MAPQ floor.

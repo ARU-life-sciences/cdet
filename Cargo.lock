@@ -349,9 +349,9 @@ dependencies = [
 
 [[package]]
 name = "mmsat"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f98aae5a8ff0cb49edafefe4455897b28e770008025d341683a8a3c82e981edc"
+checksum = "4e0306bcd7a9a165c0501a2bac529003d968d6d76be2f805c5ef87c32f9d1c41"
 dependencies = [
  "rayon",
 ]

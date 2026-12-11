@@ -229,9 +229,21 @@ struct EngineArgs {
     /// Consensus identity for two arrays to share a family
     #[arg(long, default_value_t = 0.7)]
     family_identity: f64,
+    /// Trim each array's first and last copies to where they stop matching
+    /// the consensus. Without it an array's ends can run up to one period
+    /// into the flanks
+    #[arg(long)]
+    trim_ends: bool,
+    /// Also look for arrays whose copies have diverged too far for the k-mer
+    /// scan (mmsat's neighbour-copy detector); those of at least --min-len
+    /// are kept
+    #[arg(long)]
+    diverged: bool,
 }
 
 impl EngineArgs {
+    /// mmsat's satellite engine as cdet has always used it (no short-period
+    /// detector), plus the opt-in end trimming and diverged-array detector.
     fn params(&self) -> Params {
         Params {
             k: self.k,
@@ -240,7 +252,11 @@ impl EngineArgs {
             min_copies: self.min_copies,
             min_identity: self.min_identity,
             family_identity: self.family_identity,
-            ..Params::default()
+            trim_ends: self.trim_ends,
+            diverged: self
+                .diverged
+                .then(|| mmsat::DivergedParams { max_period: self.max_period as usize, ..Default::default() }),
+            ..Params::satellites_only()
         }
     }
 }
@@ -379,7 +395,9 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
     use rayon::prelude::*;
     let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
-    let p = a.engine.params();
+    let mut p = a.engine.params();
+    // per-copy monomer rows are only needed for --monomers
+    p.keep_copies = a.monomers;
     anyhow::ensure!((4..=13).contains(&p.k), "--k must be 4-13");
     let t0 = Instant::now();
     detail!("input {}; {nt} threads; batches of {} Mb", a.fasta.display(), a.batch_mb);
@@ -422,7 +440,16 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
         e.push(&batch);
     }
     drop(batch);
-    let r = e.finish();
+    let mut r = e.finish();
+    if a.engine.diverged {
+        // the diverged detector has no length floor of its own: keep cdet's
+        // --min-len, and rebuild the families from the arrays kept
+        let found = r.arrays.iter().filter(|x| matches!(x.detector, mmsat::Detector::Diverged)).count();
+        r.arrays.retain(|x| !matches!(x.detector, mmsat::Detector::Diverged) || x.len() >= a.engine.min_len);
+        let kept = r.arrays.iter().filter(|x| matches!(x.detector, mmsat::Detector::Diverged)).count();
+        r.families = mmsat::family::cluster_all(&mut r.arrays, a.engine.family_identity);
+        info!("diverged-array detector: {found} arrays, {kept} of at least {} bp kept", a.engine.min_len);
+    }
     let t = &r.timings;
     info!("{} sequences, {} bp", r.seqs.len(), total);
     info!(
