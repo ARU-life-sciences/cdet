@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (Aegagropila)
 
 - mmsat now has its own repository (github.com/ARU-life-sciences/mmsat). cdet uses mmsat 0.2.1 from crates.io, which fixes a panic with a small `--min-len` (7 of 396 planted short-period cases crashed at `--min-len 10`). On the 16 benchmark genomes cdet's calls, genome summaries and families are identical to those with mmsat 0.1.
 - `PREFIX.arrays.tsv` has a new last column, `detector`: `satellite` for the k-mer scan, `diverged` for arrays found with `--diverged`.
