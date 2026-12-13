@@ -197,6 +197,13 @@ struct CallArgs {
     /// Skip the scan for a centromeric repeat (transposon) family
     #[arg(long)]
     no_repeats: bool,
+    /// Set aside subterminal satellite caps: families whose largest locus is
+    /// at a chromosome end (within 1 Mb, or 5% of a shorter chromosome) on at
+    /// least half the chromosomes carrying them, as in chimpanzee, gorilla and
+    /// bonobo. Kept when no other family scores as a satellite (telocentric
+    /// chromosomes)
+    #[arg(long)]
+    skip_caps: bool,
     /// CpG methylation (5mC): aligned reads carrying MM/ML (CRAM, BAM or SAM;
     /// sequence names as in the assembly), or per-CpG methylation named
     /// .bed/.bedmethyl (modkit pileup, pb-CpG-tools) or .bedgraph/.bg, plain
@@ -324,7 +331,7 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
     detail!("satellite families, best first (score = share of chromosomes with a major locus x concentration in one locus x locus size x a penalty for many loci):");
     for f in fs.iter().take(8) {
         detail!(
-            "  F{}: {} bp unit, {} bp in all; score {:.3}; major locus on {}/{} chromosomes, {:.0}% of the family in it, {:.1} loci per chromosome, median major locus {} bp{}",
+            "  F{}: {} bp unit, {} bp in all; score {:.3}; major locus on {}/{} chromosomes, {:.0}% of the family in it, {:.1} loci per chromosome, median major locus {} bp, largest locus at a chromosome end on {:.0}%{}",
             f.family + 1,
             f.cons_len,
             f.total_bp,
@@ -334,8 +341,12 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
             100.0 * f.concentration,
             f.loci_per_chrom,
             f.median_major,
+            100.0 * f.at_ends,
             f.excluded.map(|e| format!("; excluded: {e}")).unwrap_or_default()
         );
+    }
+    if let Some(caps) = &c.caps {
+        info!("subterminal caps (--skip-caps): {}", caps_text(caps, &c.features));
     }
     let best = fs.iter().find(|f| f.excluded.is_none()).map(|f| f.score).unwrap_or(0.0);
     let prior = c.prior.map(|(p, n)| format!("; clade prior {} ({n})", p.name())).unwrap_or_else(|| {
@@ -346,6 +357,24 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
         c.class,
         c.confidence.name()
     );
+}
+
+/// The `--skip-caps` decision in words.
+fn caps_text(caps: &caller::Caps, feats: &[caller::FamilyFeatures]) -> String {
+    if caps.families.is_empty() {
+        return "none".into();
+    }
+    let fams = caps
+        .families
+        .iter()
+        .map(|&f| format!("F{} (largest locus at an end on {:.0}% of its chromosomes)", f + 1, 100.0 * feats[f].at_ends))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if caps.set_aside {
+        format!("{fams} set aside")
+    } else {
+        format!("{fams} kept: no other family scores as a satellite")
+    }
 }
 
 /// One line per chromosome: the call and the evidence behind it.
@@ -480,7 +509,7 @@ fn call(a: &CallArgs) -> Result<()> {
     let seqs = r.seqs.clone();
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
     log_chromosomes(&seqs, &descs, &is_chrom, a.min_chrom);
-    let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref());
+    let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref(), a.skip_caps);
     log_satellite(&c, a.lineage.as_deref());
     let out = &a.common.out;
     let sat_class = c.class.clone();
@@ -807,16 +836,19 @@ fn call(a: &CallArgs) -> Result<()> {
             c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
         }
     )?;
+    if let Some(caps) = &c.caps {
+        writeln!(g, "subterminal_caps\t{}", caps_text(caps, &c.features))?;
+    }
     for l in repeat_lines.iter().chain(&hic_lines).chain(&meth_lines) {
         writeln!(g, "{l}")?;
     }
-    writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded")?;
+    writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded\tat_ends")?;
     let mut fs: Vec<&caller::FamilyFeatures> = c.features.iter().collect();
     fs.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.total_bp.cmp(&a.total_bp)));
     for f in fs.iter().take(20) {
         writeln!(
             g,
-            "F{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.2}\t{}\t{:.3}\t{}",
+            "F{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.2}\t{}\t{:.3}\t{}\t{:.2}",
             f.family + 1,
             f.cons_len,
             f.total_bp,
@@ -826,7 +858,8 @@ fn call(a: &CallArgs) -> Result<()> {
             f.loci_per_chrom,
             f.median_major,
             f.score,
-            f.excluded.unwrap_or("-")
+            f.excluded.unwrap_or("-"),
+            f.at_ends
         )?;
     }
     log_calls(&c, &seqs, &r);

@@ -10,3 +10,4 @@
 /bench/truth_raw/*.gff3.gz
 /bench/truth_raw/cap_atlas_*.tsv
 /bench/truth_raw/chm13v2.0_censat_v2.1.bed
+/bench/truth_raw/*_CenSat_v2.0.bed

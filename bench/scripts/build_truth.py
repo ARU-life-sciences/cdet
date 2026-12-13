@@ -165,3 +165,30 @@ for acc in ("TA299", "TA10622"):
 dk = pd.read_csv(RAW / "donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv", sep="\t")
 rows = [(r.chrom, int(r.start), int(r.end), r.name, "cenh3") for r in dk.itertuples()]
 write("donkey_t2t", rows, ASM / "donkey_t2t.fa.gz.fai")
+
+# --- Six T2T apes, primary assemblies (T2T-Primates v2.0, siamang v2.1): CenSat v2.0 annotation ---------
+# GenomeArk <asm>_CenSat_v2.0.bb (CC0) converted with kentUtils bigBedToBed; BED9, both haplotypes, 0-based.
+# The active alpha-satellite array of each chromosome is named active_hor(...) (colour 153,0,0); every other
+# class becomes censat_<class> as for CHM13 ('/' and ',' -> '_'; the 32 bp StSat caps of Pan and Gorilla are
+# censat_subTerm, the siamang's subterminal alpha censat_subTerm_mon_hor). The primary assemblies hold one
+# haplotype per chromosome, so rows on the other haplotype are dropped.
+APES = {
+    "mGorGor1": ("mGorGor1_v2.0", "mGorGor1.pri.cur.20231122"),
+    "mPanPan1": ("mPanPan1_v2.0", "mPanPan1.pri.cur.20231122"),
+    "mPanTro3": ("mPanTro3_v2.0", "mPanTro3.pri.cur.20231122"),
+    "mPonAbe1": ("mPonAbe1_v2.0", "mPonAbe1.pri.cur.20231205"),
+    "mPonPyg2": ("mPonPyg2_v2.0", "mPonPyg2.pri.cur.20231122"),
+    "mSymSyn1": ("mSymSyn1_v2.1", "mSymSyn1.pri.cur.20240514"),
+}
+for asm, (raw, fasta) in APES.items():
+    fai_path = ASM / "primates" / f"{fasta}.fasta.gz.fai"
+    seqs = fai(fai_path)
+    rows = []
+    for line in open(RAW / f"{raw}_CenSat_v2.0.bed"):
+        f = line.rstrip("\n").split("\t")
+        if f[0] not in seqs:
+            continue
+        cls = f[3].split("(")[0]
+        kind = "active_hor" if cls == "active_hor" else "censat_" + cls.replace("/", "_").replace(",", "_")
+        rows.append((f[0], int(f[1]), int(f[2]), f[3], kind))
+    write(asm, rows, fai_path)

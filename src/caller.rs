@@ -17,6 +17,9 @@
 //! the signature of satellite-based holocentromeres. Telomere-motif and
 //! microsatellite (< 10 bp) families never count. An optional lineage prior
 //! (built-in clade table) overrides the evidence for holocentric clades.
+//! With `--skip-caps`, families whose largest locus sits at a chromosome end
+//! on most chromosomes (subterminal caps: chimpanzee, gorilla, bonobo) are
+//! set aside when another family still scores as a satellite.
 
 use mmsat::{Array, Report, SeqInfo};
 
@@ -26,6 +29,20 @@ pub const LOCUS_GAP: usize = 100_000;
 pub const MAJOR: usize = 20_000;
 /// Families with shorter monomers are microsatellites.
 pub const MIN_CEN_PERIOD: usize = 10;
+/// A locus within this distance of a chromosome end (or 5% of a shorter
+/// chromosome's length) is at the end.
+pub const END_ZONE: usize = 1_000_000;
+/// With `--skip-caps`: a family whose largest locus is at a chromosome end on
+/// at least this share of the chromosomes carrying it is a subterminal cap.
+/// The 32 bp cap satellite of chimpanzee, gorilla and bonobo: 71-88%; the
+/// centromeric families of the benchmark and the six T2T apes: 0-24%.
+pub const CAP_AT_ENDS: f64 = 0.5;
+
+/// Is the interval [start, end) at an end of a sequence of length `len`?
+pub fn at_end(start: usize, end: usize, len: usize) -> bool {
+    let z = END_ZONE.min(len / 20);
+    start < z || end + z > len
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prior {
@@ -93,6 +110,9 @@ pub struct FamilyFeatures {
     pub concentration: f64,
     pub loci_per_chrom: f64,
     pub median_major: usize,
+    /// share of the carrying chromosomes whose largest locus of the family
+    /// is at a chromosome end ([`at_end`])
+    pub at_ends: f64,
     pub excluded: Option<&'static str>,
     pub score: f64,
 }
@@ -157,7 +177,20 @@ pub struct Calls {
     /// in a holocentric genome, the dispersed satellite family taken for
     /// its centromeric units (if any)
     pub holo_family: Option<usize>,
+    /// with `--skip-caps`: the cap families found and whether they were set aside
+    pub caps: Option<Caps>,
     pub chroms: Vec<ChromCall>,
+}
+
+/// The `--skip-caps` decision.
+#[derive(Clone, Debug, Default)]
+pub struct Caps {
+    /// families scoring as satellites whose largest locus is at a chromosome
+    /// end on at least [`CAP_AT_ENDS`] of their chromosomes
+    pub families: Vec<usize>,
+    /// false when no other family scores as a satellite (a telocentric
+    /// genome's centromeric satellite sits at the ends): the caps are kept
+    pub set_aside: bool,
 }
 
 fn telomeric(cons: &[u8]) -> bool {
@@ -214,7 +247,7 @@ pub fn loci(arrays: &[Array], fams: &[usize], nseq: usize) -> Vec<Vec<Locus>> {
         .collect()
 }
 
-fn features(r: &Report, is_chrom: &[bool]) -> Vec<FamilyFeatures> {
+fn features(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool]) -> Vec<FamilyFeatures> {
     let nseq = is_chrom.len();
     let nchrom = is_chrom.iter().filter(|&&c| c).count();
     (0..r.families.len())
@@ -233,21 +266,24 @@ fn features(r: &Report, is_chrom: &[bool]) -> Vec<FamilyFeatures> {
                 ft.excluded = Some("telomeric motif");
             }
             let per = loci(&r.arrays, &[f], nseq);
-            let (mut conc, mut nloci, mut majors) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut conc, mut nloci, mut majors, mut ends) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
             for (seq, ls) in per.iter().enumerate() {
                 if !is_chrom[seq] || ls.is_empty() {
                     continue;
                 }
                 let cbp: usize = ls.iter().map(|l| l.sat_bp).sum();
-                let big = ls.iter().map(|l| l.sat_bp).max().unwrap_or(0);
+                let top = ls.iter().max_by_key(|l| l.sat_bp).expect("non-empty");
+                let big = top.sat_bp;
                 if big >= MAJOR {
                     conc.push(big as f64 / cbp as f64);
                     nloci.push(ls.iter().filter(|l| l.sat_bp >= MAJOR).count() as f64);
                     majors.push(big);
+                    ends += at_end(top.start, top.end, seqs[seq].len) as usize;
                 }
             }
             ft.carrying = conc.len();
             if !conc.is_empty() {
+                ft.at_ends = ends as f64 / conc.len() as f64;
                 ft.concentration = conc.iter().sum::<f64>() / conc.len() as f64;
                 ft.loci_per_chrom = nloci.iter().sum::<f64>() / nloci.len() as f64;
                 majors.sort_unstable();
@@ -273,8 +309,27 @@ fn holo_satellite(f: &FamilyFeatures) -> bool {
         && f.concentration <= 0.6
 }
 
-pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&str>) -> Calls {
-    let feats = features(r, is_chrom);
+/// Subterminal caps (`--skip-caps`): among the families that score as
+/// satellites (>= 0.25), those whose largest locus is at a chromosome end on
+/// at least [`CAP_AT_ENDS`] of their chromosomes. They are excluded when
+/// another family still scores as a satellite; otherwise (a telocentric
+/// genome) they are kept.
+pub fn set_aside_caps(feats: &mut [FamilyFeatures]) -> Caps {
+    let cap = |f: &FamilyFeatures| f.at_ends >= CAP_AT_ENDS;
+    let sat = |f: &FamilyFeatures| f.excluded.is_none() && f.score >= 0.25;
+    let families: Vec<usize> = feats.iter().filter(|f| sat(f) && cap(f)).map(|f| f.family).collect();
+    let set_aside = !families.is_empty() && feats.iter().any(|f| sat(f) && !cap(f));
+    if set_aside {
+        for f in feats.iter_mut().filter(|f| families.contains(&f.family)) {
+            f.excluded = Some("subterminal caps");
+        }
+    }
+    Caps { families, set_aside }
+}
+
+pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&str>, skip_caps: bool) -> Calls {
+    let mut feats = features(r, seqs, is_chrom);
+    let caps = skip_caps.then(|| set_aside_caps(&mut feats));
     let prior = lineage.and_then(prior_for);
     let best_f = feats.iter().filter(|f| f.excluded.is_none()).max_by(|a, b| a.score.total_cmp(&b.score));
     let best = best_f.map(|f| f.score).unwrap_or(0.0);
@@ -338,7 +393,7 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
         })
         .collect();
     let holo_family = if class.starts_with("holocentric") { holo_family } else { None };
-    Calls { class, confidence, prior, features: feats, centromeric, holo_family, chroms }
+    Calls { class, confidence, prior, features: feats, centromeric, holo_family, caps, chroms }
 }
 
 /// Which sequences are chromosomes: those whose FASTA description names a
@@ -792,7 +847,41 @@ mod tests {
     }
 
     fn calls(chroms: Vec<ChromCall>) -> Calls {
-        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), holo_family: None, chroms }
+        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), holo_family: None, caps: None, chroms }
+    }
+
+    fn fam(family: usize, score: f64, at_ends: f64) -> FamilyFeatures {
+        FamilyFeatures { family, score, at_ends, carrying: 20, chromosomes: 25, ..Default::default() }
+    }
+
+    #[test]
+    fn ends_of_chromosomes() {
+        let mb = 1_000_000;
+        assert!(at_end(10_000, 3 * mb, 100 * mb));
+        assert!(at_end(50 * mb, 99_500_000, 100 * mb));
+        assert!(!at_end(mb, 99 * mb, 100 * mb));
+        // 5% of a short chromosome
+        assert!(at_end(100_000, 200_000, 4 * mb));
+        assert!(!at_end(250_000, 3_700_000, 4 * mb));
+    }
+
+    #[test]
+    fn caps_set_aside_unless_alone() {
+        // chimpanzee: alpha 0.91 (no ends), StSat 0.74 at ends on 74%, a minor
+        // cap family below 0.25 left alone
+        let mut f = vec![fam(0, 0.74, 0.74), fam(1, 0.91, 0.0), fam(2, 0.21, 0.75)];
+        let c = set_aside_caps(&mut f);
+        assert_eq!((c.families, c.set_aside), (vec![0], true));
+        assert_eq!(f[0].excluded, Some("subterminal caps"));
+        assert_eq!((f[1].excluded, f[2].excluded), (None, None));
+        // telocentric: the only satellite family is at the ends: kept
+        let mut t = vec![fam(0, 0.8, 0.95), fam(1, 0.1, 0.0)];
+        let c = set_aside_caps(&mut t);
+        assert_eq!((c.families, c.set_aside), (vec![0], false));
+        assert_eq!(t[0].excluded, None);
+        // an excluded family does not count as the other satellite
+        let mut m = vec![fam(0, 0.6, 0.9), FamilyFeatures { excluded: Some("microsatellite"), ..fam(1, 0.9, 0.0) }];
+        assert!(!set_aside_caps(&mut m).set_aside);
     }
 
     #[test]

@@ -53,7 +53,7 @@ The panel has no truth. It checks consistency:
 - `scripts/ano2bed.awk`: `ONEview X.1ano | awk -v OFS='\t' -f ano2bed.awk` turns FasTAN masks into BED (name = period, score = FasTAN X score).
 
 Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/assemblies/` as BGZF with `.fai` and
-`.gzi` (sequence IDs kept as in the source, descriptions dropped). ToL assemblies are used in place (`tol -f ID`).
+`.gzi` (sequence IDs kept as in the source, descriptions dropped; the apes in `primates/` as downloaded). ToL assemblies are used in place (`tol -f ID`).
 `ddAraThal4.1.fa` there is an uncompressed copy made only because TRASH needs a plain `.fa`.
 
 ## Kinds
@@ -61,14 +61,14 @@ Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/
 | kind | meaning | sets |
 |---|---|---|
 | `array` | centromeric satellite array as published | ddAraThal4.1 (CEN178), mo17_t2t (CentC) |
-| `active_hor` | live alpha-satellite HOR array (censat name `...H#L`, all members live) | chm13v2.0 |
-| `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*) | chm13v2.0 |
+| `active_hor` | live alpha-satellite HOR array (CHM13: censat name `...H#L`, all members live; apes: CenSat `active_hor(...)`) | chm13v2.0, the six apes |
+| `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*); apes add e.g. subTerm, mon_hor, subTerm_mon_hor, cenSat | chm13v2.0, the six apes |
 | `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1 and donkey_t2t (re-called) |
 | `point` | point centromere (CDEI-III) | sacCer_R64 |
 | `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
 | `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas) | drGeuUrba1.1, drAilAlti1.1 |
 
-For locus scoring use `active_hor` (CHM13), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey), `point`, `regional`,
+For locus scoring use `active_hor` (CHM13, apes), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey), `point`, `regional`,
 `cen_region`; for core scoring use `cenh3` (Mo17) and `core` (S. pombe).
 
 ## Per-set provenance and caveats
@@ -179,6 +179,21 @@ array. Some unplaced contigs are enriched too, e.g. NW_027225519.1, 0.18 Mb at 5
 satellite arrays, are not in the truth, and carry under a fifth of a chromosome domain's excess reads. Use the
 `satfree` rows for locus precision; `awk '$4 ~ /satfree/'` selects them. Per-individual domains and folds are in
 `truth_raw/donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv`.
+
+**mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2, mSymSyn1 (six T2T apes, added 2026-12-12).** Held out: added
+after the caller was tuned, to test it. Gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan (T2T-Primates
+v2.0) and siamang (v2.1). Truth is the CenSat v2.0 annotation from GenomeArk (`<asm>_CenSat_v2.0.bb`, CC0;
+github.com/marbl/Primates), converted with kentUtils `bigBedToBed`. Each chromosome's active alpha-satellite HOR array
+is named `active_hor(...)` and becomes kind `active_hor`; every other class becomes `censat_<class>` as for CHM13, with
+`/` and `,` turned into `_`. The annotation covers both haplotypes. The FASTAs are GenomeArk's primary
+assemblies (`*.pri.cur.*.fasta.gz`, md5-checked, in `assemblies/primates/`), which take one haplotype per chromosome,
+so rows on the other haplotype are dropped. That leaves 25-27 `active_hor` rows on 25 chromosomes (26 in the siamang;
+bonobo and chimpanzee chr4 are split). The bonobo and Sumatran orangutan FASTAs also hold 5 and 4 unlocalized
+`_random` pieces, none with an active array. Gorilla, bonobo and chimpanzee have large 32 bp StSat (pCht) caps at most
+chromosome ends (`censat_subTerm`). The siamang has subterminal alpha arrays (`censat_subTerm_mon_hor`), typically
+3.8 Mb, larger than its active arrays (typically 1 Mb). In the orangutans the other alpha arrays are only classed
+`mon/hor`. Score calls with `--kinds active_hor`. CDR-Finder calls and CENP-A CUT&RUN exist for the five
+non-gibbon apes (`truth_raw/SOURCES.md`) but are not used.
 
 **Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
 (holocentric Lepidoptera); Juncus effusus lpJunEffu1.1 (monocentric,

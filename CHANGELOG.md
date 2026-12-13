@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `cdet call --skip-caps` (opt-in) sets aside subterminal satellite caps. These are families whose largest locus is at a chromosome end (within 1 Mb, or 5% of a shorter chromosome) on at least half their chromosomes; they are set aside only when another family still scores as a satellite. Active alpha arrays hit: chimpanzee 8 -> 25/25, gorilla 5 -> 24/25, bonobo 17 -> 22/25 (now classed satellite, not transposon). The other 16 benchmark genomes keep every hit and class. In the donkey, 6 wrong high-confidence calls on cap arrays become no call, so its high-confidence calls go from 7/17 right to 10/11. Without the flag, calls are identical to 0.3.0 on all 22 genomes.
+- `PREFIX.genome.tsv`: the family table has a new last column, `at_ends` (the share of the family's chromosomes whose largest locus is at an end); with `--skip-caps` there is also a `subterminal_caps` line.
+- bench: six T2T apes added as truth (gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan, siamang; CenSat v2.0 active alpha HOR arrays on the primary assemblies). Without `--skip-caps` cdet hits 69 of 151 active arrays.
+
 ## 0.3.0 (Aegagropila)
 
 - mmsat now has its own repository (github.com/ARU-life-sciences/mmsat). cdet uses mmsat 0.2.1 from crates.io, which fixes a panic with a small `--min-len` (7 of 396 planted short-period cases crashed at `--min-len 10`). On the 16 benchmark genomes cdet's calls, genome summaries and families are identical to those with mmsat 0.1.
