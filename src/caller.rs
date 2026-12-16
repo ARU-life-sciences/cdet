@@ -11,10 +11,20 @@
 //! - carry: share of chromosomes with a major locus (≥ 20 kb of the family)
 //! - concentration: mean share of a chromosome's family bp in its largest locus
 //! - size: median largest-locus bp, 20 kb → 0 to 500 kb → 1 on a log scale
-//! - dispersion: 1 / (1 + max(0, loci per chromosome − 3) / 3)
+//! - dispersion: 1 / (1 + max(0, n − 3) / 3), n the median number of major
+//!   loci per chromosome (the median, so that a few chromosomes with many
+//!   loci do not sink a family: the orangutan alpha satellite has 1-4 on
+//!   most chromosomes but 12-36 along the acrocentrics' short arms)
+//!
+//! When several families are centromeric, a chromosome's call is the locus
+//! of the highest-scoring family in the region (major loci chained across
+//! gaps of at most [`REGION_GAP`]) of its largest locus: a centromeric satellite
+//! beside a larger pericentromeric one, as the mouse minor and major
+//! satellites.
 //!
 //! A family on most chromosomes in many loci each (Luzula, Rhynchospora) is
-//! the signature of satellite-based holocentromeres. Telomere-motif and
+//! the signature of satellite-based holocentromeres (judged on the mean
+//! number of loci per chromosome). Telomere-motif and
 //! microsatellite (< 10 bp) families never count. An optional lineage prior
 //! (built-in clade table) overrides the evidence for holocentric clades.
 //! With `--skip-caps`, families whose largest locus sits at a chromosome end
@@ -49,6 +59,53 @@ pub const CAP_AT_ENDS: f64 = 0.5;
 pub const ABUT_GAP: usize = 250_000;
 /// See [`ABUT_GAP`].
 pub const ABUT_SHARE: f64 = 0.5;
+/// When several families are centromeric, major loci of those families on
+/// a chromosome chained across gaps of at most this form one region, and the
+/// call is the locus of the highest-scoring family in the region of the
+/// largest locus ([`region_pick`]). Mouse: the minor satellite (the
+/// centromere) lies within 250 kb of the larger major satellite on 30 of 35
+/// chromosomes; 2 Mb also takes in the major satellite's further blocks.
+pub const REGION_GAP: usize = 2_000_000;
+
+/// The dispersion factor of a family with `n` major loci on a typical
+/// chromosome (the median over the chromosomes carrying it).
+pub fn dispersion(n: f64) -> f64 {
+    1.0 / (1.0 + (n - 3.0).max(0.0) / 3.0)
+}
+
+/// Which of a chromosome's loci of the centromeric families to call. `ls`
+/// is sorted by satellite bp, largest first; `score[i]` is the genome-wide
+/// score of the family of `ls[i]`'s largest array. In the region of the
+/// largest locus (major loci, at least [`MAJOR`], chained across gaps of at
+/// most [`REGION_GAP`]), the major locus of the highest-scoring family; on
+/// equal scores, the larger. Minor loci neither join nor bridge a region:
+/// on Juncus' 9-12 Mb chromosomes, 1-3 kb arrays of the better family would
+/// otherwise take calls from 44-237 kb loci.
+pub fn region_pick(ls: &[Locus], score: &[f64]) -> usize {
+    if ls.len() < 2 || ls[0].sat_bp < MAJOR {
+        return 0;
+    }
+    // loci of one chromosome are disjoint, so in order of start their ends
+    // increase too
+    let mut by: Vec<usize> = (0..ls.len()).filter(|&i| ls[i].sat_bp >= MAJOR).collect();
+    by.sort_by_key(|&i| ls[i].start);
+    let p = by.iter().position(|&i| i == 0).expect("the largest locus");
+    let (mut lo, mut hi) = (p, p);
+    while lo > 0 && ls[by[lo]].start.saturating_sub(ls[by[lo - 1]].end) <= REGION_GAP {
+        lo -= 1;
+    }
+    while hi + 1 < by.len() && ls[by[hi + 1]].start.saturating_sub(ls[by[hi]].end) <= REGION_GAP {
+        hi += 1;
+    }
+    let region = &by[lo..=hi];
+    let mut pick = 0;
+    for i in 1..ls.len() {
+        if region.contains(&i) && score[i] > score[pick] {
+            pick = i;
+        }
+    }
+    pick
+}
 
 /// Is the interval [start, end) at an end of a sequence of length `len`?
 pub fn at_end(start: usize, end: usize, len: usize) -> bool {
@@ -120,7 +177,10 @@ pub struct FamilyFeatures {
     pub carrying: usize,
     pub chromosomes: usize,
     pub concentration: f64,
+    /// mean number of major loci per carrying chromosome
     pub loci_per_chrom: f64,
+    /// median of the same (the upper one for an even count), for [`dispersion`]
+    pub median_loci: f64,
     pub median_major: usize,
     /// share of the carrying chromosomes whose largest locus of the family
     /// is at a chromosome end ([`at_end`])
@@ -170,7 +230,8 @@ pub struct ChromCall {
     /// other candidate loci of the centromeric families on this chromosome
     pub alternatives: usize,
     pub second_bp: usize,
-    /// all candidate loci, most satellite first
+    /// all candidate loci: the satellite call first ([`region_pick`]), then
+    /// the others, most satellite first
     pub candidates: Vec<Locus>,
     /// evidence behind the call: "satellite", "repeats", either with
     /// "+hic", or "hic"
@@ -318,14 +379,15 @@ fn features(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool]) -> Vec<FamilyFeatur
                 ft.at_ends = ends as f64 / conc.len() as f64;
                 ft.concentration = conc.iter().sum::<f64>() / conc.len() as f64;
                 ft.loci_per_chrom = nloci.iter().sum::<f64>() / nloci.len() as f64;
+                nloci.sort_by(f64::total_cmp);
+                ft.median_loci = nloci[nloci.len() / 2];
                 majors.sort_unstable();
                 ft.median_major = majors[majors.len() / 2];
             }
             if ft.excluded.is_none() && nchrom > 0 {
                 let carry = ft.carrying as f64 / nchrom as f64;
                 let size = ((ft.median_major.max(1) as f64 / MAJOR as f64).ln() / 25f64.ln()).clamp(0.0, 1.0);
-                let disp = 1.0 / (1.0 + (ft.loci_per_chrom - 3.0).max(0.0) / 3.0);
-                ft.score = carry * ft.concentration * size * disp;
+                ft.score = carry * ft.concentration * size * dispersion(ft.median_loci);
             }
             ft
         })
@@ -421,6 +483,17 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
         .map(|s| {
             let mut ls = per[s].clone();
             ls.sort_by_key(|l| std::cmp::Reverse(l.sat_bp));
+            let mut note = String::new();
+            if centromeric.len() > 1 {
+                let fam = |l: &Locus| r.arrays[l.arrays[0]].family;
+                let score: Vec<f64> = ls.iter().map(|l| feats[fam(l)].score).collect();
+                let p = region_pick(&ls, &score);
+                if p > 0 {
+                    note = format!("F{} locus beside a larger F{} locus at {}-{}", fam(&ls[p]) + 1, fam(&ls[0]) + 1, ls[0].start, ls[0].end);
+                    let l = ls.remove(p);
+                    ls.insert(0, l);
+                }
+            }
             let second = ls.get(1).map(|l| l.sat_bp).unwrap_or(0);
             let alternatives = ls.len().saturating_sub(1);
             let candidates = ls.clone();
@@ -445,7 +518,7 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
                 source,
                 repeat: None,
                 hic_peak: None,
-                note: String::new(),
+                note,
             }
         })
         .collect();
@@ -933,6 +1006,40 @@ mod tests {
 
     fn set_aside(c: &Caps) -> Vec<usize> {
         c.caps.iter().filter(|c| c.set_aside).map(|c| c.family).collect()
+    }
+
+    #[test]
+    fn dispersion_of_a_typical_chromosome() {
+        assert_eq!(dispersion(1.0), 1.0);
+        assert_eq!(dispersion(3.0), 1.0);
+        assert_eq!(dispersion(6.0), 0.5);
+        // orangutan alpha satellite: mean 10.3 loci per chromosome, median 3
+        assert!(dispersion(10.3) < 0.3);
+    }
+
+    #[test]
+    fn region_pick_prefers_the_better_family_nearby() {
+        let mb = 1_000_000;
+        // a large locus of a weaker family (pericentromeric), a small one of
+        // the best family 1 Mb away (centromeric), and a locus of an even
+        // better family 40 Mb away (outside the region)
+        let ls = vec![locus(10 * mb, 15 * mb), locus(50 * mb, 51 * mb), locus(9 * mb - 200_000, 9 * mb)];
+        assert_eq!(region_pick(&ls, &[0.6, 0.95, 0.9]), 2);
+        // the region chains across loci: 15 -> 16 Mb, 16.5 -> 18 Mb
+        let ls = vec![locus(10 * mb, 15 * mb), locus(16 * mb, 16 * mb + 500_000), locus(18 * mb, 18 * mb + 200_000)];
+        assert_eq!(region_pick(&ls, &[0.6, 0.5, 0.9]), 2);
+        // a gap over REGION_GAP breaks the region
+        let ls = vec![locus(10 * mb, 15 * mb), locus(17 * mb + 1, 17 * mb + 200_000)];
+        assert_eq!(region_pick(&ls, &[0.6, 0.9]), 0);
+        // equal scores keep the largest; one locus is the call
+        let ls = vec![locus(10 * mb, 15 * mb), locus(16 * mb, 16 * mb + 500_000)];
+        assert_eq!(region_pick(&ls, &[0.8, 0.8]), 0);
+        assert_eq!(region_pick(&ls[..1], &[0.8]), 0);
+        // minor loci (< MAJOR) are never picked and do not bridge a gap
+        let ls = vec![locus(10 * mb, 10 * mb + 200_000), locus(11 * mb, 11 * mb + 1_000)];
+        assert_eq!(region_pick(&ls, &[0.3, 0.9]), 0);
+        let ls = vec![locus(10 * mb, 10 * mb + 200_000), locus(13 * mb, 13 * mb + 50_000), locus(11 * mb, 11 * mb + 1_000)];
+        assert_eq!(region_pick(&ls, &[0.3, 0.9, 0.3]), 0);
     }
 
     #[test]

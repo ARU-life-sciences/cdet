@@ -181,8 +181,9 @@ satellite arrays, are not in the truth, and carry under a fifth of a chromosome 
 `satfree` rows for locus precision; `awk '$4 ~ /satfree/'` selects them. Per-individual domains and folds are in
 `truth_raw/donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv`.
 
-**mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2, mSymSyn1 (six T2T apes, added 2026-12-12).** Held out: added
-after the caller was tuned, to test it. Gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan (T2T-Primates
+**mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2, mSymSyn1 (six T2T apes, added 2026-12-12).** Held out when added
+(after the caller was tuned), but no longer: `--skip-caps` was then designed on gorilla, bonobo and chimpanzee, and the
+median in the dispersion term on the orangutans. Gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan (T2T-Primates
 v2.0) and siamang (v2.1). Truth is the CenSat v2.0 annotation from GenomeArk (`<asm>_CenSat_v2.0.bb`, CC0;
 github.com/marbl/Primates), converted with kentUtils `bigBedToBed`. Each chromosome's active alpha-satellite HOR array
 is named `active_hor(...)` and becomes kind `active_hor`; every other class becomes `censat_<class>` as for CHM13, with
@@ -209,7 +210,8 @@ array starts at 2.7 Mb, as the paper reports. In CAST/EiJ, chr1 and chr2 carry i
 Table 10), which is probably a duplication in the assembly. `cen_region` rows are the paper's centromere regions (Supp
 Table 13, end - start = size, so 0-based). They are mostly major satellite, and on 12 CAST/EiJ chromosomes they start
 after the minor satellite, so they reward calls on the pericentromere. Score calls with `--kinds minor_cen`. These two
-genomes are not held out: the `--skip-caps` abutment rule was set on them.
+genomes are not held out: the `--skip-caps` abutment rule was set on them, and so was the rule that calls the
+higher-scoring family's locus beside a larger one (`REGION_GAP`).
 
 **Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
 (holocentric Lepidoptera); Juncus effusus lpJunEffu1.1 (monocentric,

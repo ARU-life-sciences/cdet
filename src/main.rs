@@ -333,7 +333,7 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
     detail!("satellite families, best first (score = share of chromosomes with a major locus x concentration in one locus x locus size x a penalty for many loci):");
     for f in fs.iter().take(8) {
         detail!(
-            "  F{}: {} bp unit, {} bp in all; score {:.3}; major locus on {}/{} chromosomes, {:.0}% of the family in it, {:.1} loci per chromosome, median major locus {} bp, largest locus at a chromosome end on {:.0}%{}",
+            "  F{}: {} bp unit, {} bp in all; score {:.3}; major locus on {}/{} chromosomes, {:.0}% of the family in it, {:.1} loci per chromosome (median {}), median major locus {} bp, largest locus at a chromosome end on {:.0}%{}",
             f.family + 1,
             f.cons_len,
             f.total_bp,
@@ -342,6 +342,7 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
             f.chromosomes,
             100.0 * f.concentration,
             f.loci_per_chrom,
+            f.median_loci,
             f.median_major,
             100.0 * f.at_ends,
             f.excluded.map(|e| format!("; excluded: {e}")).unwrap_or_default()
@@ -852,13 +853,13 @@ fn call(a: &CallArgs) -> Result<()> {
     for l in repeat_lines.iter().chain(&hic_lines).chain(&meth_lines) {
         writeln!(g, "{l}")?;
     }
-    writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded\tat_ends")?;
+    writeln!(g, "#family\tcons_len\ttotal_bp\tcarrying\tchromosomes\tconcentration\tloci_per_chrom\tmedian_major_bp\tscore\texcluded\tat_ends\tmedian_loci")?;
     let mut fs: Vec<&caller::FamilyFeatures> = c.features.iter().collect();
     fs.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.total_bp.cmp(&a.total_bp)));
     for f in fs.iter().take(20) {
         writeln!(
             g,
-            "F{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.2}\t{}\t{:.3}\t{}\t{:.2}",
+            "F{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.2}\t{}\t{:.3}\t{}\t{:.2}\t{}",
             f.family + 1,
             f.cons_len,
             f.total_bp,
@@ -869,7 +870,8 @@ fn call(a: &CallArgs) -> Result<()> {
             f.median_major,
             f.score,
             f.excluded.unwrap_or("-"),
-            f.at_ends
+            f.at_ends,
+            f.median_loci
         )?;
     }
     log_calls(&c, &seqs, &r);
