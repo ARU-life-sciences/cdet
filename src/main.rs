@@ -200,9 +200,10 @@ struct CallArgs {
     /// Set aside subterminal satellite caps: families whose largest locus is
     /// at a chromosome end (within 1 Mb, or 5% of a shorter chromosome) on at
     /// least half the chromosomes carrying them, as in chimpanzee, gorilla and
-    /// bonobo. Kept when no other family scores as a satellite. Not for
-    /// telocentric genomes with a pericentromeric satellite: in the mouse it
-    /// sets aside the minor satellite, the centromere itself
+    /// bonobo. Kept when no other family scores as a satellite, or when on
+    /// at least half their chromosomes their largest locus lies within 250 kb
+    /// of a major locus of a satellite family that is not a cap (a telocentric
+    /// centromere beside its pericentromeric satellite, as in the mouse)
     #[arg(long)]
     skip_caps: bool,
     /// CpG methylation (5mC): aligned reads carrying MM/ML (CRAM, BAM or SAM;
@@ -362,20 +363,28 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
 
 /// The `--skip-caps` decision in words.
 fn caps_text(caps: &caller::Caps, feats: &[caller::FamilyFeatures]) -> String {
-    if caps.families.is_empty() {
+    if caps.caps.is_empty() {
         return "none".into();
     }
-    let fams = caps
-        .families
-        .iter()
-        .map(|&f| format!("F{} (largest locus at an end on {:.0}% of its chromosomes)", f + 1, 100.0 * feats[f].at_ends))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if caps.set_aside {
-        format!("{fams} set aside")
-    } else {
-        format!("{fams} kept: no other family scores as a satellite")
+    let ends = |c: &caller::Cap| format!("F{} (largest locus at an end on {:.0}% of its chromosomes)", c.family + 1, 100.0 * feats[c.family].at_ends);
+    if caps.alone {
+        let fams = caps.caps.iter().map(ends).collect::<Vec<_>>().join(", ");
+        return format!("{fams} kept: no other family scores as a satellite");
     }
+    caps.caps
+        .iter()
+        .map(|c| {
+            let next = if c.neighbours.is_empty() {
+                String::new()
+            } else {
+                let ns = c.neighbours.iter().map(|n| format!("F{}", n + 1)).collect::<Vec<_>>().join(",");
+                format!(", within {} kb of {ns} on {} of {} chromosomes", caller::ABUT_GAP / 1000, c.abutting, c.chroms)
+            };
+            let what = if c.set_aside { "set aside" } else { "kept: next to another satellite (a telocentric centromere)" };
+            format!("{}{next} {what}", ends(c))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// One line per chromosome: the call and the evidence behind it.
