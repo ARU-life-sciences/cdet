@@ -200,8 +200,9 @@ struct CallArgs {
     /// Set aside subterminal satellite caps: families whose largest locus is
     /// at a chromosome end (within 1 Mb, or 5% of a shorter chromosome) on at
     /// least half the chromosomes carrying them, as in chimpanzee, gorilla and
-    /// bonobo. Kept when no other family scores as a satellite (telocentric
-    /// chromosomes)
+    /// bonobo. Kept when no other family scores as a satellite. Not for
+    /// telocentric genomes with a pericentromeric satellite: in the mouse it
+    /// sets aside the minor satellite, the centromere itself
     #[arg(long)]
     skip_caps: bool,
     /// CpG methylation (5mC): aligned reads carrying MM/ML (CRAM, BAM or SAM;
