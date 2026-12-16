@@ -192,3 +192,30 @@ for asm, (raw, fasta) in APES.items():
         kind = "active_hor" if cls == "active_hor" else "censat_" + cls.replace("/", "_").replace(",", "_")
         rows.append((f[0], int(f[1]), int(f[2]), f[3], kind))
     write(asm, rows, fai_path)
+
+# --- Mouse T2T C57BL/6J and CAST/EiJ (Keane et al. 2025 Nat Genet; GCA_964188535.1, GCA_964188545.1) -----
+# Telocentric: CENP-A sits on the minor satellite at one chromosome end, beside the pericentromeric major
+# satellite. No CENP-A data, so the centromere is sequence-defined: minor_cen = the minor satellite array nearest
+# the chromosome start, minor_other = the other minor satellite arrays. Arrays are made here
+# (mouse_minor_sat_arrays_blast_X14462.tsv: BLAST of X14462, hits merged across < 20 kb, arrays covering >= 10 kb;
+# per-chromosome totals 90-103% of the paper's Supp Table 10). cen_region = the paper's centromere region (Supp
+# Table 13), mostly major satellite; on 12 CAST/EiJ chromosomes it starts after the minor satellite. Supp Table 13
+# has end - start = size, so starts are taken as 0-based, as for Mo17.
+MICE = {"mouse_C57BL6J_t2t": ("C57BL_6J", 0), "mouse_CASTEiJ_t2t": ("CAST_EiJ", 5)}
+minor = pd.read_csv(RAW / "mouse_minor_sat_arrays_blast_X14462.tsv", sep="\t")
+st13 = pd.read_excel(RAW / "keane2025_natgenet_mouse_t2t_supp_tables.xlsx", "ST13", header=None)
+for asm, (strain, col) in MICE.items():
+    rep = [l.rstrip("\n").split("\t") for l in open(ASM / "mouse" / f"{asm}.assembly_report.txt") if not l.startswith("#")]
+    acc = {r[2]: r[4] for r in rep if r[1] == "assembled-molecule"}
+    rows = []
+    t = st13.iloc[:, col:col + 4].dropna()
+    t = t[pd.to_numeric(t.iloc[:, 1], errors="coerce").notna()]  # data rows: numeric start (drops headers, Total)
+    for _, r in t.iterrows():
+        c, s, e = str(r.iloc[0]).removesuffix(".0"), int(r.iloc[1]), int(r.iloc[2])
+        assert e - s == int(r.iloc[3])
+        rows.append((acc[c], s, e, f"chr{c}_cen_region", "cen_region"))
+    arrays = minor[minor.strain == strain].sort_values(["chrom", "start"])
+    for chrom, g in arrays.groupby("chrom", sort=False):
+        for i, (s, e, n) in enumerate(zip(g.start, g.end, g.name)):
+            rows.append((chrom, int(s), int(e), f"{n}_minor_{i + 1}", "minor_cen" if i == 0 else "minor_other"))
+    write(asm, rows, ASM / "mouse" / f"{asm}.fa.gz.fai")

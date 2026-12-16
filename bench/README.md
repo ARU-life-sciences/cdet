@@ -66,9 +66,10 @@ Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/
 | `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1 and donkey_t2t (re-called) |
 | `point` | point centromere (CDEI-III) | sacCer_R64 |
 | `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
-| `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas) | drGeuUrba1.1, drAilAlti1.1 |
+| `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas; mouse: Keane et al. Supp Table 13, mostly major satellite) | drGeuUrba1.1, drAilAlti1.1, the two mice |
+| `minor_cen`, `minor_other` | mouse minor satellite arrays found by BLAST: the one nearest the chromosome start (the telocentric centromere), and the rest | mouse_C57BL6J_t2t, mouse_CASTEiJ_t2t |
 
-For locus scoring use `active_hor` (CHM13, apes), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey), `point`, `regional`,
+For locus scoring use `active_hor` (CHM13, apes), `minor_cen` (mice), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey), `point`, `regional`,
 `cen_region`; for core scoring use `cenh3` (Mo17) and `core` (S. pombe).
 
 ## Per-set provenance and caveats
@@ -194,6 +195,21 @@ chromosome ends (`censat_subTerm`). The siamang has subterminal alpha arrays (`c
 3.8 Mb, larger than its active arrays (typically 1 Mb). In the orangutans the other alpha arrays are only classed
 `mon/hor`. Score calls with `--kinds active_hor`. CDR-Finder calls and CENP-A CUT&RUN exist for the five
 non-gibbon apes (`truth_raw/SOURCES.md`) but are not used.
+
+**mouse_C57BL6J_t2t, mouse_CASTEiJ_t2t (mouse T2T, added 2026-12-16).** Keane et al. 2025 Nat Genet, GCA_964188535.1
+and GCA_964188545.1 (NCBI, md5-checked, recompressed to BGZF in `assemblies/mouse/`). All chromosomes are
+telocentric: CENP-A sits on the minor satellite (120 bp) at one end, next to the pericentromeric major satellite
+(234 bp), and every chromosome here starts at that end. The paper has no CENP-A data, so the centromere is
+sequence-defined. The minor satellite (GenBank X14462, 121 bp) was BLASTed against each assembly
+(`cdet/mouse_caps/minor/blast.sh` on Lustre, blastn 2.16, evalue 1e-10). Hits were merged across gaps under 20 kb
+and arrays covering at least 10 kb kept (`arrays.py`, giving `truth_raw/mouse_minor_sat_arrays_blast_X14462.tsv`).
+Per-chromosome totals are 90-103% of the paper's Supp Table 10. The array nearest the chromosome start is
+`minor_cen`, the others `minor_other`. C57BL/6J chr4 (1.7 kb), chr7 and chr18 have no minor satellite array; its chr11
+array starts at 2.7 Mb, as the paper reports. In CAST/EiJ, chr1 and chr2 carry identical arrays (also identical in Supp
+Table 10), which is probably a duplication in the assembly. `cen_region` rows are the paper's centromere regions (Supp
+Table 13, end - start = size, so 0-based). They are mostly major satellite, and on 12 CAST/EiJ chromosomes they start
+after the minor satellite, so they reward calls on the pericentromere. Score calls with `--kinds minor_cen`. These two
+genomes are not held out: the `--skip-caps` abutment rule was set on them.
 
 **Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
 (holocentric Lepidoptera); Juncus effusus lpJunEffu1.1 (monocentric,
