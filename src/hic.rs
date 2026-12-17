@@ -160,7 +160,9 @@ pub fn load(path: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) ->
         anyhow::bail!("no Hi-C reference name matches an assembly chromosome");
     }
     let opts = mmst::hic::ContactOptions { min_mapq: o.min_mapq, max_nm: o.max_nm, ..Default::default() };
+    let progress = mmio::log::progress("Hi-C", None, mmio::log::Unit::Count("contacts"));
     let mut add = |cs: &[mmst::hic::Contact]| {
+        progress.add(cs.len() as u64);
         for c in cs {
             if let (Some(Some(c1)), Some(Some(c2))) = (ref_chrom.get(c.r1 as usize), ref_chrom.get(c.r2 as usize)) {
                 bn.add(*c1, c.p1.saturating_sub(1) as usize, *c2, c.p2.saturating_sub(1) as usize);
@@ -172,6 +174,7 @@ pub fn load(path: &Path, seqs: &[SeqInfo], is_chrom: &[bool], o: &HicOptions) ->
         mut other => mmst::hic::contacts_any(&mut other, &opts, &mut add),
     }
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    progress.finish();
     let summary = format!(
         "{} records, {} primary ({} paired), {} duplicates, {} below MAPQ {}, {} pair + {} chimeric contacts",
         st.records, st.primary, st.paired, st.duplicates, st.low_mapq, o.min_mapq, st.pair_contacts, st.chimeric_contacts
@@ -257,6 +260,7 @@ pub fn load_pairs(
     let trim = ro.trim.max(20);
     // read -> (chromosome index, 0-based position), by unique minimizers
     let genome: u64 = seqs.iter().map(|s| s.len as u64).sum();
+    mmio::log::step!("indexing unique {}-mer minimizers of {} to place reads", ro.k, fasta.display());
     let placer = cdet::place::Placer::build(fasta, genome, ro.k, ro.w)?;
     let index_note = format!(" ({} minimizers, {} MB)", placer.stats.minimizers, placer.stats.slots * 8 / 1_000_000);
     anyhow::ensure!(placer.n_seqs() == seqs.len(), "placer index and assembly disagree on sequence count");
@@ -268,6 +272,8 @@ pub fn load_pairs(
     let ti = t0.elapsed().as_secs_f64();
     let want = mmst::Want { seq: true, ..Default::default() };
     let max_pairs = if ro.max_pairs == 0 { u64::MAX } else { ro.max_pairs };
+    mmio::log::step!("placing read pairs by their first {trim} bases");
+    let progress = mmio::log::progress("placing", (ro.max_pairs > 0).then_some(ro.max_pairs), mmio::log::Unit::Count("read pairs"));
     use std::sync::atomic::{AtomicU64, Ordering};
     let pairs = AtomicU64::new(0);
     let dups = AtomicU64::new(0);
@@ -304,7 +310,7 @@ pub fn load_pairs(
                     out.push((c1 as u32, p1 as u32, c2 as u32, p2 as u32));
                 }
                 true
-            }, &pairs, &dups, &btx);
+            }, &pairs, &dups, &btx, &progress);
         }
         for path in reads.iter().filter(|p| !is_fastq(p)) {
             if pairs.load(Ordering::Relaxed) >= max_pairs {
@@ -350,6 +356,7 @@ pub fn load_pairs(
                 Ok((n, out))
             },
             |(n, out): (u64, Vec<(u32, u32, u32, u32)>)| {
+                progress.add(n);
                 let total = pairs.fetch_add(n, Ordering::Relaxed) + n;
                 let _ = btx.send(out);
                 total < max_pairs
@@ -365,6 +372,7 @@ pub fn load_pairs(
         res.map(|_| (bn, both))
     });
     let (bn, both) = walk?;
+    progress.finish();
     let pairs = pairs.into_inner();
     let dups = dups.into_inner();
     let how = format!("unique {}-mer minimizers, w {}", ro.k, ro.w);
@@ -402,6 +410,7 @@ fn fastq_pairs<F>(
     pairs: &std::sync::atomic::AtomicU64,
     dups: &std::sync::atomic::AtomicU64,
     btx: &std::sync::mpsc::SyncSender<Vec<(u32, u32, u32, u32)>>,
+    progress: &mmio::log::Progress,
 ) -> Result<()>
 where
     F: Fn(&[u8], &[u8], &mut Vec<(u32, u32, u32, u32)>) -> bool + Sync,
@@ -466,6 +475,7 @@ where
                     })
                     .collect();
                 let n = batch.len() as u64;
+                progress.add(n);
                 for (out, nd) in outs {
                     dups.fetch_add(nd, Ordering::Relaxed);
                     let _ = btx.send(out);
@@ -881,7 +891,7 @@ pub fn analyse(b: &Bins, calls: &[Option<(usize, usize)>]) -> HicResult {
     };
     let candidates = [search(false), search(true)];
     let scores: Vec<f64> = candidates.iter().map(|p| objective(p)).collect();
-    crate::log::detail_line(&format!("Hi-C search: objective {:.3} from pooled partners, {:.3} trimmed", scores[0], scores[1]));
+    mmio::log::detail!("Hi-C search: objective {:.3} from pooled partners, {:.3} trimmed", scores[0], scores[1]);
     let pick = if scores[1] > scores[0] { 1 } else { 0 };
     let pred = candidates[pick].clone();
     let (mut po, mut pe) = (0f64, 0f64);

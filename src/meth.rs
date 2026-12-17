@@ -349,6 +349,7 @@ fn load_reads(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Resu
     let want = mmst::Want { mapq: true, cigar: true, seq: true, tags: vec![*b"MM", *b"ML", *b"Mm", *b"Ml"], ..Default::default() };
     let bins = Mutex::new(MethBins::new(seqs));
     let stats = Mutex::new(MethStats::default());
+    let progress = mmio::log::progress("5mC", None, mmio::log::Unit::Count("reads"));
     mmst::par::for_each_container_unordered_with(
         &mut r,
         &want,
@@ -395,6 +396,7 @@ fn load_reads(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Resu
             Ok((out, st))
         },
         |(out, st)| {
+            progress.add(st.records);
             let mut b = bins.lock().unwrap_or_else(|e| e.into_inner());
             for (s, bin, n, m) in out {
                 b.add(s, bin * BIN, n, m);
@@ -410,6 +412,7 @@ fn load_reads(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Resu
         },
     )
     .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+    progress.finish();
     let mut st = stats.into_inner().unwrap_or_else(|e| e.into_inner());
     st.summary = format!(
         "{} records; {} primary on the assembly at MAPQ >= {min_mapq} ({} below), {} with 5mC calls, {} calls{}",

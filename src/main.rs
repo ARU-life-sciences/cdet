@@ -1,12 +1,10 @@
 mod caller;
 mod eval;
 mod hic;
-mod log;
 mod meth;
 mod repeats;
 
-use log::{detail, info};
-
+use mmio::log::{Unit, detail, step};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -14,14 +12,30 @@ use mmsat::{Engine, Params, Report, Sequence};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::OnceLock;
+
+const AFTER_HELP: &str = "Progress goes to stderr: a start line, each step with the time since the start, and a summary \
+with wall and CPU time and peak memory. -q leaves only warnings and errors, -v adds the details, and MM_LOG=quiet or \
+MM_LOG=verbose sets the level for a whole pipeline. call, arrays and repeats keep a run log of everything in \
+PREFIX.log (or --log FILE). Each output table starts with a provenance line, #mm {json} (tool, version, git commit, \
+command line, inputs); --no-provenance or MM_NO_PROVENANCE=1 leaves it out.";
 
 /// cdet: fast centromere detection for eukaryotic genome assemblies.
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("CDET_GIT"), ")"), about, long_about = None)]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("CDET_GIT"), ")"), about, long_about = None, after_help = AFTER_HELP)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    #[command(flatten, next_help_heading = "Logging and provenance")]
+    log: mmio::log::LogArgs,
+    /// Write no provenance line (`#mm {json}`) at the top of output tables and the run log
+    /// (also MM_NO_PROVENANCE=1)
+    #[arg(long, global = true, help_heading = "Logging and provenance")]
+    no_provenance: bool,
+    /// In the provenance line, fingerprint each input by hashing the whole file (xxh3), not its
+    /// size and first and last MiB
+    #[arg(long, global = true, help_heading = "Logging and provenance")]
+    provenance_full: bool,
 }
 
 #[derive(Subcommand)]
@@ -30,7 +44,8 @@ enum Cmd {
     Call(CallArgs),
     /// Find satellite (tandem-repeat) arrays: consensus, monomers, HORs, families
     Arrays(ArraysArgs),
-    /// Score arrays or centromere calls against truth intervals (BED6 + kind)
+    /// Score arrays or centromere calls against truth intervals (BED6 + kind); -v adds one line
+    /// per truth interval or chromosome
     Eval(EvalArgs),
     /// Experimental: interspersed repeats concentrated in one locus per chromosome
     Repeats(RepeatsArgs),
@@ -91,9 +106,6 @@ struct RepeatsArgs {
     /// Treat sequences of at least this many bp as chromosomes
     #[arg(long)]
     min_chrom: Option<usize>,
-    /// Print the details PREFIX.log holds to stderr too
-    #[arg(short = 'v', long)]
-    verbose: bool,
 }
 
 #[derive(Args)]
@@ -119,9 +131,6 @@ struct EvalArgs {
     /// A call this close (bp) to truth counts as within tolerance
     #[arg(long, default_value_t = 1_000_000)]
     tol: usize,
-    /// One line per truth interval or chromosome
-    #[arg(short, long)]
-    verbose: bool,
 }
 
 #[derive(Args)]
@@ -140,11 +149,6 @@ struct CommonArgs {
     /// Sequence held in memory at once (Mb); a longer chromosome is taken whole
     #[arg(long, default_value_t = 500)]
     batch_mb: usize,
-    /// Print the details PREFIX.log holds to stderr too (settings,
-    /// chromosomes, family scores, each decision's reasoning, per-chromosome
-    /// table)
-    #[arg(short = 'v', long)]
-    verbose: bool,
     #[command(flatten)]
     engine: EngineArgs,
 }
@@ -282,26 +286,50 @@ fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
-    let p = with_suffix(prefix, suffix);
-    Ok(BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?))
-}
+/// The provenance record of this run (tool, version, git commit, command
+/// line, inputs), set once in `main`.
+static PROV: OnceLock<mmio::Provenance> = OnceLock::new();
 
-/// Streams the assembly through the engine in batches of about
-/// `--batch-mb` Mb (only one batch of sequence in memory), then writes the
-/// array outputs. Returns the FASTA descriptions too.
-/// Opens PREFIX.log and records what is being run and where.
-fn start_log(out: &Path, verbose: bool) -> Result<()> {
-    let path = with_suffix(out, ".log");
-    log::init(Some(&path), verbose)?;
-    detail!("cdet {} (git {})", env!("CARGO_PKG_VERSION"), env!("CDET_GIT"));
-    detail!("command: {}", std::env::args().collect::<Vec<_>>().join(" "));
-    let host = std::env::var("HOSTNAME").ok().or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()));
-    detail!("host {}; started {}; log {}", host.unwrap_or_else(|| "?".into()), log::utc_now(), path.display());
-    if let Ok(j) = std::env::var("LSB_JOBID") {
-        detail!("LSF job {j}{}", std::env::var("LSB_JOBINDEX").map(|i| format!("[{i}]")).unwrap_or_default());
+/// Writes the provenance line (`#mm {json}`) first into an output table,
+/// unless it is off (--no-provenance, MM_NO_PROVENANCE) or `path` is not a
+/// file (`None`: stdout, which gets it only when redirected to a new file).
+fn provenance_line(w: &mut impl Write, path: Option<&Path>) -> Result<()> {
+    if let Some(p) = PROV.get()
+        && p.wanted(path)
+    {
+        p.write_table(w)?;
     }
     Ok(())
+}
+
+/// Creates PREFIX + suffix, starting with the provenance line.
+fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
+    let p = with_suffix(prefix, suffix);
+    let mut w = BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?);
+    provenance_line(&mut w, Some(&p))?;
+    Ok(w)
+}
+
+/// The run log's path (PREFIX.log, or --log FILE), set once in `main`.
+static RUN_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+/// " and the run log PATH", for the last step.
+fn run_log_note() -> String {
+    RUN_LOG.get().map(|p| format!(" and the run log {}", p.display())).unwrap_or_default()
+}
+
+/// A length in bp for stderr: `950 bp`, `64.3 kb`, `12.6 Mb`, `3.10 Gb`.
+fn bp(n: usize) -> String {
+    if n < 1000 { format!("{n} bp") } else { format!("{}b", mmio::log::fmt::count(n as u64)) }
+}
+
+/// Where the run is, for the log: host and LSF job.
+fn log_host() {
+    let host = std::env::var("HOSTNAME").ok().or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()));
+    let job = std::env::var("LSB_JOBID")
+        .map(|j| format!("; LSF job {j}{}", std::env::var("LSB_JOBINDEX").map(|i| format!("[{i}]")).unwrap_or_default()))
+        .unwrap_or_default();
+    detail!("git {}; host {}{job}", env!("CDET_GIT"), host.as_deref().unwrap_or("?"));
 }
 
 /// How chromosomes were chosen, and which.
@@ -321,7 +349,7 @@ fn log_chromosomes(seqs: &[mmsat::SeqInfo], descs: &[String], is_chrom: &[bool],
         let longest = seqs.iter().map(|s| s.len).max().unwrap_or(0);
         format!("length >= {} bp (2% of the longest, at least 100 kb)", (longest / 50).max(100_000))
     };
-    info!("{n} chromosomes of {} sequences ({:.1}% of {total} bp), chosen by {how}", seqs.len(), 100.0 * cbp as f64 / total.max(1) as f64);
+    step!("{n} chromosomes of {} sequences ({:.1}% of {}), chosen by {how}", seqs.len(), 100.0 * cbp as f64 / total.max(1) as f64, bp(total));
     let list: Vec<String> = seqs.iter().zip(is_chrom).filter(|x| *x.1).map(|(s, _)| format!("{} {:.2} Mb", s.name, s.len as f64 / 1e6)).collect();
     detail!("chromosomes: {}", list.join(", "));
 }
@@ -349,13 +377,13 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
         );
     }
     if let Some(caps) = &c.caps {
-        info!("subterminal caps (--skip-caps): {}", caps_text(caps, &c.features));
+        step!("subterminal caps (--skip-caps): {}", caps_text(caps, &c.features));
     }
     let best = fs.iter().find(|f| f.excluded.is_none()).map(|f| f.score).unwrap_or(0.0);
     let prior = c.prior.map(|(p, n)| format!("; clade prior {} ({n})", p.name())).unwrap_or_else(|| {
         lineage.map(|l| format!("; no clade prior for '{l}'")).unwrap_or_default()
     });
-    info!(
+    step!(
         "satellites alone: {} ({}); best family score {best:.3} (satellite from 0.5, low confidence from 0.25){prior}",
         c.class,
         c.confidence.name()
@@ -425,13 +453,23 @@ fn log_calls(c: &caller::Calls, seqs: &[mmsat::SeqInfo], r: &Report) {
     }
 }
 
-/// Ends the log with the total time and peak memory.
-fn end_log(t0: Instant) {
-    info!("done in {:.1}s; peak memory {}", t0.elapsed().as_secs_f64(), log::peak_memory());
-    log::flush();
+/// Opens a FASTA for reading with a progress line on stderr (`label`, in
+/// bytes of the file as stored).
+fn open_fasta(path: &Path, threads: usize, label: &str) -> Result<(mmft::Reader, mmio::log::Progress)> {
+    let size = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+    let p = mmio::log::progress(label, size, Unit::Bytes);
+    let hook = p.clone();
+    let mut o = mmft::OpenOptions::new();
+    o.threads(threads.clamp(1, 8)).progress(move |n| hook.add(n));
+    // mmft's errors name the file
+    let rd = o.open(path)?;
+    Ok((rd, p))
 }
 
-fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result<(Vec<String>, Report, Instant, Vec<repeats::Hit>)> {
+/// Streams the assembly through the engine in batches of about
+/// `--batch-mb` Mb (only one batch of sequence in memory), then writes the
+/// array outputs. Returns the FASTA descriptions too.
+fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result<(Vec<String>, Report, Vec<repeats::Hit>)> {
     use rayon::prelude::*;
     let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
@@ -439,14 +477,27 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
     // per-copy monomer rows are only needed for --monomers
     p.keep_copies = a.monomers;
     anyhow::ensure!((4..=13).contains(&p.k), "--k must be 4-13");
-    let t0 = Instant::now();
-    detail!("input {}; {nt} threads; batches of {} Mb", a.fasta.display(), a.batch_mb);
+    detail!("batches of {} Mb", a.batch_mb);
     detail!("satellite engine settings: {p:?}");
     if let Some(o) = sample {
         detail!("repeat scan settings: {o:?}");
     }
-    let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8))
-        .with_context(|| format!("opening {}", a.fasta.display()))?;
+    // mmsat has no progress of its own: a progress line while the first
+    // batch is read, then a step per batch scanned
+    step!("reading the assembly");
+    let (mut rd, progress) = open_fasta(&a.fasta, nt, "reading")?;
+    let mut reading = Some(progress);
+    let mut scanning = |batch: &[Sequence], first: usize, read: usize, only: bool| {
+        if let Some(p) = reading.take() {
+            p.finish();
+        }
+        let (n, bases) = (batch.len(), batch.iter().map(|s| s.len()).sum::<usize>());
+        if only {
+            step!("scanning {n} sequence{} ({}) for tandem repeats", if n == 1 { "" } else { "s" }, bp(bases));
+        } else {
+            step!("scanning sequences {}-{} ({}; {} read so far) for tandem repeats", first + 1, first + n, bp(bases), bp(read));
+        }
+    };
     let mut e = Engine::new(p);
     let (mut batch, mut batch_bp, mut descs, mut total) = (Vec::new(), 0usize, Vec::new(), 0usize);
     // k-mers for the repeat-family scan, sampled from the same pass
@@ -468,6 +519,7 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
         total += s.len();
         batch.push(s);
         if batch_bp >= limit {
+            scanning(&batch, first_in_batch, total, false);
             take(&batch, first_in_batch, &mut hits);
             first_in_batch += batch.len();
             e.push(&batch);
@@ -476,10 +528,12 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
         }
     }
     if !batch.is_empty() {
+        scanning(&batch, first_in_batch, total, first_in_batch == 0);
         take(&batch, first_in_batch, &mut hits);
         e.push(&batch);
     }
     drop(batch);
+    step!("grouping arrays into families");
     let mut r = e.finish();
     if a.engine.diverged {
         // the diverged detector has no length floor of its own: keep cdet's
@@ -488,35 +542,33 @@ fn run_arrays(a: &CommonArgs, sample: Option<&repeats::RepeatOptions>) -> Result
         r.arrays.retain(|x| !matches!(x.detector, mmsat::Detector::Diverged) || x.len() >= a.engine.min_len);
         let kept = r.arrays.iter().filter(|x| matches!(x.detector, mmsat::Detector::Diverged)).count();
         r.families = mmsat::family::cluster_all(&mut r.arrays, a.engine.family_identity);
-        info!("diverged-array detector: {found} arrays, {kept} of at least {} bp kept", a.engine.min_len);
+        step!("diverged-array detector: {found} arrays, {kept} of at least {} bp kept", a.engine.min_len);
     }
     let t = &r.timings;
-    info!("{} sequences, {} bp", r.seqs.len(), total);
-    info!(
-        "scan {:.1}s ({} regions, {} bp), arrays {:.1}s ({} rough), HOR {:.1}s, families {:.1}s",
+    let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
+    step!("{} sequences, {}: {} arrays ({}) in {} families", r.seqs.len(), bp(total), r.arrays.len(), bp(arr_bp), r.families.len());
+    detail!(
+        "satellite engine time: scan {:.1}s ({} regions, {} bp), arrays {:.1}s ({} rough), HOR {:.1}s, families {:.1}s",
         t.scan_s, t.regions, t.region_bp, t.arrays_s, t.rough, t.hor_s, t.families_s
     );
-    let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
-    info!("{} arrays ({} bp), {} families", r.arrays.len(), arr_bp, r.families.len());
     mmsat::report::write_arrays(&mut create(&a.out, ".arrays.tsv")?, &r)?;
     mmsat::report::write_families(&mut create(&a.out, ".families.tsv")?, &r)?;
     if a.monomers {
         mmsat::report::write_monomers(&mut create(&a.out, ".monomers.tsv")?, &r)?;
     }
-    Ok((descs, r, t0, hits))
+    Ok((descs, r, hits))
 }
 
 fn arrays(a: &ArraysArgs) -> Result<()> {
-    start_log(&a.common.out, a.common.verbose)?;
-    let (_, _, t0, _) = run_arrays(&a.common, None)?;
-    end_log(t0);
+    run_arrays(&a.common, None)?;
+    let out = a.common.out.display();
+    step!("wrote {out}.arrays.tsv, {out}.families.tsv{}", if a.common.monomers { format!(", {out}.monomers.tsv") } else { String::new() });
     Ok(())
 }
 
 fn call(a: &CallArgs) -> Result<()> {
-    start_log(&a.common.out, a.common.verbose)?;
     let ro = repeats::RepeatOptions::default();
-    let (descs, r, t0, hits) = run_arrays(&a.common, (!a.no_repeats).then_some(&ro))?;
+    let (descs, r, hits) = run_arrays(&a.common, (!a.no_repeats).then_some(&ro))?;
     let seqs = r.seqs.clone();
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
     log_chromosomes(&seqs, &descs, &is_chrom, a.min_chrom);
@@ -529,9 +581,9 @@ fn call(a: &CallArgs) -> Result<()> {
     let mut repeat_lines: Vec<String> = Vec::new();
     let mut rep: Option<(Vec<Vec<repeats::Peak>>, bool)> = None;
     if !a.no_repeats {
-        let tr = Instant::now();
         let lens: Vec<usize> = seqs.iter().map(|s| s.len).collect();
         let nhits = hits.len();
+        step!("looking for a transposon family in one locus per chromosome ({} sampled k-mers)", mmio::log::fmt::count(nhits as u64));
         let rr = repeats::analyse(hits, &lens, &is_chrom, &ro);
         let (informative, why) = caller::repeat_informative(&rr);
         let h = rr.held;
@@ -544,15 +596,14 @@ fn call(a: &CallArgs) -> Result<()> {
             h.n_chosen, h.agree_carried, h.agree_carried_other, 100.0 * h.at_ends, h.chosen, h.other, h.splits
         ));
         repeat_lines.push(format!("repeat_informative\t{} ({why})", if informative { "yes" } else { "no" }));
-        info!(
-            "repeats: {} concentrated k-mers; out of sample {:.0} chosen, agreement {:.2} vs {:.2}, {:.0}% at ends; informative: {} ({why}); {:.1}s",
+        step!(
+            "repeats: {} concentrated k-mers; out of sample {:.0} chosen, agreement {:.2} vs {:.2}, {:.0}% at ends; informative: {} ({why})",
             rr.selected,
             h.n_chosen,
             h.agree_carried,
             h.agree_carried_other,
             100.0 * h.at_ends,
-            if informative { "yes" } else { "no" },
-            tr.elapsed().as_secs_f64()
+            if informative { "yes" } else { "no" }
         );
         for (sq, ps) in rr.peaks.iter().enumerate() {
             if is_chrom[sq] && !ps.is_empty() {
@@ -580,13 +631,19 @@ fn call(a: &CallArgs) -> Result<()> {
     if !has_hic && let Some((peaks, informative)) = &rep {
         let d = caller::integrate_repeats(&mut c, peaks, *informative, None);
         repeat_lines.push(format!("repeat_decision\t{d}"));
-        info!("repeats: {d}");
+        step!("repeats: {d}");
     }
 
     // Hi-C: check the satellite calls, then fold the evidence into them
     let mut hic_lines: Vec<String> = Vec::new();
     if a.hic.is_some() || !a.hic_reads.is_empty() {
-        let th = Instant::now();
+        match (&a.hic, a.hic_reads.as_slice()) {
+            (Some(p), _) => step!("reading Hi-C contacts from {}", p.display()),
+            (None, reads) => step!(
+                "Hi-C from raw read pairs in {}",
+                reads.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            ),
+        }
         let ho = hic::HicOptions { min_mapq: a.hic_mapq, target_bins: 4000, max_nm: a.hic_max_nm };
         let (bins, hs) = match (&a.hic, a.hic_reads.as_slice()) {
             (Some(cram), _) => hic::load(cram, &seqs, &is_chrom, &ho)?,
@@ -606,7 +663,7 @@ fn call(a: &CallArgs) -> Result<()> {
             )?,
             _ => unreachable!(),
         };
-        info!("Hi-C {} in {:.1}s", hs.summary, th.elapsed().as_secs_f64());
+        step!("Hi-C: {}", hs.summary);
         let calls: Vec<Option<(usize, usize)>> =
             c.chroms.iter().map(|cc| cc.locus.as_ref().map(|l| (l.start, l.end))).collect();
         let hr = hic::analyse(&bins, &calls);
@@ -641,13 +698,13 @@ fn call(a: &CallArgs) -> Result<()> {
             "hic_held_out_enrichment\t{:.2} (sd {:.2}, {} splits; random interior bins {:.2}; {:.0}% of loci next to ends)",
             h.enrichment, h.sd, h.splits, h.random, 100.0 * h.at_ends
         ));
-        info!(
+        step!(
             "Hi-C bin {} bp; satellite calls trans O/E {ce}; Hi-C-only centromeres O/E {:.2}; chromosome ends O/E {:.2}; partners agree on one locus for {}/{} chromosomes ({} at ends); held-out O/E {:.2} (random {:.2}, {:.0}% at ends)",
             hr.bin, hr.predicted_enrichment, hr.end_enrichment, hr.agreeing.0, hr.agreeing.1, hr.agreeing_at_ends,
             hr.held_out.enrichment, hr.held_out.random, 100.0 * hr.held_out.at_ends
         );
         let pred: Vec<Option<(usize, usize, f64)>> = hr.per_chrom.iter().map(|h| h.predicted).collect();
-        info!("Hi-C informative: {} ({why})", if informative { "yes" } else { "no" });
+        step!("Hi-C informative: {} ({why})", if informative { "yes" } else { "no" });
         if let Some((peaks, rep_inf)) = &rep {
             let rcalls: Vec<Option<(usize, usize)>> =
                 c.chroms.iter().map(|cc| peaks[cc.seq].first().map(|p| (p.start, p.end))).collect();
@@ -656,7 +713,7 @@ fn call(a: &CallArgs) -> Result<()> {
             hic_lines.push(format!("hic_repeat_call_enrichment\t{}", rep_oe.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into())));
             let d = caller::integrate_repeats(&mut c, peaks, *rep_inf, informative.then_some((hr.call_enrichment, rep_oe)));
             repeat_lines.push(format!("repeat_decision\t{d}"));
-            info!(
+            step!(
                 "repeats: {d}; repeat calls trans O/E {}",
                 rep_oe.map(|x| format!("{x:.2}")).unwrap_or_else(|| ".".into())
             );
@@ -747,7 +804,7 @@ fn call(a: &CallArgs) -> Result<()> {
             ff.loci_per_chrom,
             100.0 * ff.concentration
         );
-        info!("holocentric family {line}");
+        step!("holocentric family {line}");
         repeat_lines.push(format!("holocentric_family\t{line}"));
         let mut bed = create(out, ".holocentromeres.bed")?;
         for (i, a) in r.arrays.iter().enumerate().filter(|(_, a)| a.family == *f) {
@@ -880,20 +937,21 @@ fn call(a: &CallArgs) -> Result<()> {
         *by.entry(cc.source).or_default() += 1;
     }
     let sources: Vec<String> = by.iter().map(|(k, v)| format!("{v} {k}")).collect();
-    info!(
+    step!(
         "{} ({}); {called}/{} chromosomes called ({})",
         c.class,
         c.confidence.name(),
         c.chroms.len(),
         if sources.is_empty() { "-".into() } else { sources.join(", ") }
     );
-    info!(
-        "outputs: {}.{{centromeres,genome,arrays,families{}{}}}.tsv and .log",
-        out.display(),
-        if a.hic.is_some() || !a.hic_reads.is_empty() { ",hic" } else { "" },
-        if a.meth.is_some() { ",meth" } else { "" }
-    );
-    end_log(t0);
+    let mut tables = vec!["centromeres", "genome", "arrays", "families"];
+    for (on, t) in [(a.common.monomers, "monomers"), (has_hic, "hic"), (a.meth.is_some(), "meth")] {
+        if on {
+            tables.push(t);
+        }
+    }
+    let bed = if holo.is_some() { format!(", {}.holocentromeres.bed", out.display()) } else { String::new() };
+    step!("wrote {}.{{{}}}.tsv{bed}{}", out.display(), tables.join(","), run_log_note());
     Ok(())
 }
 
@@ -901,9 +959,9 @@ fn call(a: &CallArgs) -> Result<()> {
 /// tests methylation on the calls that are certain without it, folds it
 /// into the calls, and writes PREFIX.meth.tsv. Returns the genome.tsv lines.
 fn methylation(path: &Path, a: &CallArgs, r: &Report, seqs: &[mmsat::SeqInfo], is_chrom: &[bool], c: &mut caller::Calls) -> Result<Vec<String>> {
-    let tm = Instant::now();
+    step!("reading 5mC from {}", path.display());
     let (mb, ms) = meth::load(path, &a.common.fasta, seqs, a.meth_mapq)?;
-    info!("5mC: {} in {:.1}s", ms.summary, tm.elapsed().as_secs_f64());
+    step!("5mC: {}", ms.summary);
     let mask = meth::array_mask(&r.arrays, seqs);
     let (ncalls, gmean) = mb.genome(is_chrom);
     let mbc = mb.median_bin_calls(is_chrom);
@@ -918,7 +976,7 @@ fn methylation(path: &Path, a: &CallArgs, r: &Report, seqs: &[mmsat::SeqInfo], i
     let before: Vec<Option<(usize, usize)>> = c.chroms.iter().map(|cc| cc.locus.as_ref().map(|l| (l.start, l.end))).collect();
     let dec = caller::integrate_meth(c, &steps, informative);
     let changed = c.chroms.iter().zip(&before).filter(|(cc, b)| cc.locus.as_ref().map(|l| (l.start, l.end)) != **b).count();
-    info!(
+    step!(
         "5mC: genome mean {gmean:.3}, median {mbc} calls per 5 kb bin; informative: {} ({why}); {changed} calls moved",
         if informative { "yes" } else { "no" }
     );
@@ -970,9 +1028,11 @@ fn meth_bins(a: &MethBinsArgs) -> Result<()> {
     rayon::ThreadPoolBuilder::new().num_threads(threads(a.threads)).build_global()?;
     let seqs: Vec<mmsat::SeqInfo> =
         mmst::open(&a.reads)?.header().refs.iter().map(|(n, l)| mmsat::SeqInfo { name: n.clone(), len: *l as usize }).collect();
+    step!("reading 5mC from {}", a.reads.display());
     let (b, st) = meth::load(&a.reads, &a.fasta, &seqs, a.mapq)?;
-    eprintln!("cdet meth-bins: {}", st.summary);
+    step!("5mC: {}", st.summary);
     let mut w = BufWriter::new(std::io::stdout().lock());
+    provenance_line(&mut w, None)?;
     writeln!(w, "#contig\tstart\tend\tcalls\tmean_p")?;
     for (i, s) in seqs.iter().enumerate() {
         for (j, (n, m)) in b.bins(i).enumerate() {
@@ -986,13 +1046,12 @@ fn meth_bins(a: &MethBinsArgs) -> Result<()> {
 /// `cdet repeats`: concentrated interspersed repeats (experimental).
 fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
     use rayon::prelude::*;
-    start_log(&a.out, a.verbose)?;
     let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
     anyhow::ensure!((11..=32).contains(&a.k), "--k must be 11-32");
-    let t0 = Instant::now();
     let threshold = u64::MAX / a.scale.max(1);
-    let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8)).with_context(|| format!("opening {}", a.fasta.display()))?;
+    step!("sampling {}-mers", a.k);
+    let (mut rd, progress) = open_fasta(&a.fasta, nt, "reading")?;
     let (mut seqs, mut descs, mut hits) = (Vec::new(), Vec::new(), Vec::new());
     let mut batch: Vec<(u32, Sequence)> = Vec::new();
     let mut batch_bp = 0usize;
@@ -1014,10 +1073,11 @@ fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
         }
     }
     flush(&mut batch, &mut hits);
+    progress.finish();
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
     let nchrom = is_chrom.iter().filter(|&&c| c).count();
     let lens: Vec<usize> = seqs.iter().map(|s| s.len).collect();
-    info!("{} sequences ({nchrom} chromosomes), {} k-mer hits kept, {:.1}s", seqs.len(), hits.len(), t0.elapsed().as_secs_f64());
+    step!("{} sequences ({nchrom} chromosomes), {} k-mer hits kept", seqs.len(), hits.len());
     let stats = repeats::kmer_stats(hits, &lens, &is_chrom, a.window_share, a.min_window);
     let interspersed: Vec<&repeats::KmerStat> = stats.iter().filter(|s| s.tandem < 0.5).collect();
     let selected: Vec<&repeats::KmerStat> = interspersed
@@ -1025,16 +1085,15 @@ fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
         .copied()
         .filter(|s| s.carrying * 2 >= nchrom && s.concentration - s.expected >= a.min_excess)
         .collect();
-    info!(
-        "{} k-mers with >= {} copies, {} interspersed, {} concentrated on >= half the chromosomes, {:.1}s",
+    step!(
+        "{} k-mers with >= {} copies, {} interspersed, {} concentrated on >= half the chromosomes",
         stats.len(),
         repeats::MIN_COPIES,
         interspersed.len(),
-        selected.len(),
-        t0.elapsed().as_secs_f64()
+        selected.len()
     );
     let ho = repeats::held_out(&stats, &is_chrom, a.min_excess, 20);
-    info!(
+    step!(
         "held-out: chosen k-mers {:.0} per split; excess concentration on unseen chromosomes {:.3} (other k-mers {:.3}); agreement on one place {:.2} (other {:.2}); among carried copies {:.2} (other {:.2}); {:.0}% of places at ends; {} splits",
         ho.n_chosen, ho.chosen, ho.other, ho.agree, ho.agree_other, ho.agree_carried, ho.agree_carried_other, 100.0 * ho.at_ends, ho.splits
     );
@@ -1077,13 +1136,43 @@ fn repeat_scan(a: &RepeatsArgs) -> Result<()> {
             None => writeln!(w, "{}\t-\t-\t0\t0\t0\t0", seqs[s].name)?,
         }
     }
-    info!("wrote {} and {}", with_suffix(&a.out, ".repeat_kmers.tsv").display(), with_suffix(&a.out, ".repeat_peaks.tsv").display());
-    end_log(t0);
+    step!(
+        "wrote {} and {}{}",
+        with_suffix(&a.out, ".repeat_kmers.tsv").display(),
+        with_suffix(&a.out, ".repeat_peaks.tsv").display(),
+        run_log_note()
+    );
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// The files a command reads, for the start line and the provenance record.
+fn inputs(cmd: &Cmd) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    match cmd {
+        Cmd::Call(a) => {
+            v.push(a.common.fasta.clone());
+            v.extend(a.hic.iter().cloned());
+            v.extend(a.hic_reads.iter().cloned());
+            v.extend(a.meth.iter().cloned());
+        }
+        Cmd::Arrays(a) => v.push(a.common.fasta.clone()),
+        Cmd::Repeats(a) => v.push(a.fasta.clone()),
+        Cmd::MethBins(a) => {
+            v.push(a.reads.clone());
+            if a.fasta.as_os_str() != "-" {
+                v.push(a.fasta.clone());
+            }
+        }
+        Cmd::Eval(e) => {
+            v.push(e.truth.clone());
+            v.extend(e.calls.iter().cloned());
+            v.extend(e.arrays.iter().cloned());
+        }
+    }
+    v
+}
+
+fn dispatch(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Call(a) => call(a),
         Cmd::Arrays(a) => arrays(a),
@@ -1091,13 +1180,58 @@ fn main() -> Result<()> {
         Cmd::MethBins(a) => meth_bins(a),
         Cmd::Eval(e) => {
             anyhow::ensure!(e.calls.is_some() || e.arrays.is_some(), "give --calls and/or --arrays");
+            let lines = cli.log.verbose > 0;
+            provenance_line(&mut std::io::stdout().lock(), None)?;
             if let Some(a) = &e.arrays {
-                eval::arrays(&e.truth, a, &e.kinds, &e.family, &e.precision_kinds, e.verbose)?;
+                eval::arrays(&e.truth, a, &e.kinds, &e.family, &e.precision_kinds, lines)?;
             }
             if let Some(c) = &e.calls {
-                eval::calls(&e.truth, c, &e.kinds, e.tol, e.verbose)?;
+                eval::calls(&e.truth, c, &e.kinds, e.tol, lines)?;
             }
             Ok(())
         }
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let (command, prefix, nt) = match &cli.cmd {
+        Cmd::Call(a) => ("call", Some(&a.common.out), threads(a.common.threads)),
+        Cmd::Arrays(a) => ("arrays", Some(&a.common.out), threads(a.common.threads)),
+        Cmd::Repeats(a) => ("repeats", Some(&a.out), threads(a.threads)),
+        Cmd::MethBins(a) => ("meth-bins", None, threads(a.threads)),
+        Cmd::Eval(_) => ("eval", None, 1),
+    };
+    let files = inputs(&cli.cmd);
+    // fingerprints the inputs (size, first and last MiB) before any output is created
+    let prov = PROV.get_or_init(|| {
+        mmio::provenance!()
+            .args(std::env::args_os().skip(1))
+            .off(cli.no_provenance)
+            .full(cli.provenance_full)
+            .inputs(&files)
+    });
+    // the run log: --log FILE, else PREFIX.log for the commands that write files
+    let log_path = cli.log.file().map(Path::to_path_buf).or_else(|| prefix.map(|p| with_suffix(p, ".log")));
+    if let Some(p) = &log_path {
+        let _ = RUN_LOG.set(p.clone());
+    }
+    let run = mmio::log::init(
+        mmio::log::config!()
+            .command(command)
+            .level(cli.log.level())
+            .log_file(log_path.as_deref())
+            .threads(nt)
+            .data_to_stdout(matches!(cli.cmd, Cmd::MethBins(_) | Cmd::Eval(_)))
+            .provenance(prov)
+            .inputs(&files),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("cdet: error: {e}");
+        std::process::exit(1)
+    });
+    log_host();
+    if let Err(e) = dispatch(&cli) {
+        run.fail(e);
     }
 }

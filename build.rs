@@ -1,23 +1,18 @@
-//! Records the git commit the binary was built from, for --version and the
-//! run log ("unknown" outside a git checkout, e.g. from crates.io).
+//! Records the git commit the binary was built from, for --version, the run
+//! log and the provenance record (`#mm`) in output tables. mm-io works it out:
+//! from `.cargo_vcs_info.json` in a crates.io build, else from git, with
+//! `-dirty` when a tracked file differs; "unknown" from a plain tarball.
 fn main() {
-    let rev = std::process::Command::new("git")
-        .args(["describe", "--always", "--dirty", "--abbrev=7"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=CDET_GIT={rev}");
-    // rebuild when the commit or the working tree changes: HEAD, the
-    // branch it points at, packed refs and the index
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
-    println!("cargo:rerun-if-changed=.git/packed-refs");
-    if let Ok(head) = std::fs::read_to_string(".git/HEAD")
-        && let Some(r) = head.trim().strip_prefix("ref: ")
-    {
-        println!("cargo:rerun-if-changed=.git/{r}");
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+    match mmio::build::git_info(&dir) {
+        Some(g) => {
+            for p in &g.watch {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+            // MMIO_GIT goes into the provenance record (mmio::provenance!)
+            println!("cargo:rustc-env=MMIO_GIT={}", g.commit);
+            println!("cargo:rustc-env=CDET_GIT={}", g.commit);
+        }
+        None => println!("cargo:rustc-env=CDET_GIT=unknown"),
     }
 }

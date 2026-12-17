@@ -22,6 +22,10 @@ mmft = { version = "0.9", default-features = false }
 rayon = "1.10"
 mmst = "0.3.1"
 mmsat = { version = "0.3.0", default-features = false }
+mm-io = { version = "0.2.1", features = ["clap"] }
+
+[build-dependencies]
+mm-io = "0.2.1"
 
 [profile.release]
 lto = "fat"
