@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (Protoschwenkia)
 
 - Output tables (`centromeres`, `genome`, `arrays`, `families`, `hic`, `meth`, `monomers`, the repeat tables and `holocentromeres.bed`) and the run log start with a provenance line, `#mm {json}`: tool, version, git commit, command line and the inputs with their sizes and fingerprints (mm-io's record, shared by the mm* tools). `cdet eval` and `cdet meth-bins` write it when their output goes to a file. It has no date or host, so reruns give identical files; `--no-provenance` or `MM_NO_PROVENANCE=1` leaves it out, and `--provenance-full` hashes whole input files. Readers that skip `#` lines are unaffected, as are `cdet eval` and the bench scripts.
 - stderr follows the mm* tools' format (mm-io's `mmio::log`): a start line with version, command, threads and inputs; each step with the time since the start; progress through the assembly (bytes), Hi-C contacts or read pairs and 5mC reads; and a summary with wall time, CPU time, cores used and peak memory. `-q` leaves only warnings and errors, `-v` adds the details and `-vv` debug lines; `MM_LOG` sets the level for a pipeline. A failed run prints how long it ran, then `cdet: error: …` (it was Rust's `Error: …`). `-v`, `-q` and `--log FILE` are global flags; `cdet eval -v` still prints one line per truth interval.
