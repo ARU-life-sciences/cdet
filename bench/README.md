@@ -63,13 +63,13 @@ Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/
 | `array` | centromeric satellite array as published | ddAraThal4.1 (CEN178), mo17_t2t (CentC) |
 | `active_hor` | live alpha-satellite HOR array (CHM13: censat name `...H#L`, all members live; apes: CenSat `active_hor(...)`) | chm13v2.0, the six apes |
 | `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*); apes add e.g. subTerm, mon_hor, subTerm_mon_hor, cenSat | chm13v2.0, the six apes |
-| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1 and donkey_t2t (re-called) |
+| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1, donkey_t2t and horse_t2t (both re-called) |
 | `point` | point centromere (CDEI-III) | sacCer_R64 |
 | `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
 | `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas; mouse: Keane et al. Supp Table 13, mostly major satellite) | drGeuUrba1.1, drAilAlti1.1, the two mice |
 | `minor_cen`, `minor_other` | mouse minor satellite arrays found by BLAST: the one nearest the chromosome start (the telocentric centromere), and the rest | mouse_C57BL6J_t2t, mouse_CASTEiJ_t2t |
 
-For locus scoring use `active_hor` (CHM13, apes), `minor_cen` (mice), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey), `point`, `regional`,
+For locus scoring use `active_hor` (CHM13, apes), `minor_cen` (mice), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey, horse), `point`, `regional`,
 `cen_region`; for core scoring use `cenh3` (Mo17) and `core` (S. pombe).
 
 ## Per-set provenance and caveats
@@ -180,6 +180,30 @@ array. Some unplaced contigs are enriched too, e.g. NW_027225519.1, 0.18 Mb at 5
 satellite arrays, are not in the truth, and carry under a fifth of a chromosome domain's excess reads. Use the
 `satfree` rows for locus precision; `awk '$4 ~ /satfree/'` selects them. Per-individual domains and folds are in
 `truth_raw/donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv`.
+
+**horse_t2t (Equus caballus T2T-horse1.0, added 2026-12-17; held out).** GenBank GCA_052818215.1 (CM128049.1-
+CM128082.1), China Agricultural University. Added after 0.4.0's caller changes (median dispersion, region rule,
+`--skip-caps`), so it is a held-out check of them. Horse is mostly a 37cen-satellite genome with one known
+satellite-free centromere (ECA11), and 18 of its 33 chromosomes (ECA14-31) are acrocentric, with the centromere at
+the start. No paper gives T2T-horse1.0 centromere coordinates, so the truth is a re-call made as for the donkey
+(`horse_cenpa/` on Lustre, same scripts): the CENP-A ChIP and input of four horses, A, C, D and S, from PRJNA385275
+(Nergadze et al. 2018; first 8M pairs per run), mapped with `minimap2 -x sr`, with a maximum-sum domain per
+chromosome and horse at ChIP - 2 x expected. Satellite arrays come from BLAST of GenBank horse satellites
+(`truth_raw/horse_sat_arrays_blast_T2T-horse1.0.tsv`: 37cen X70916.1, 37c AY029358.1 and sat227 X63460.1, which
+hit the same arrays and are merged as 37cen; cen1 AJ889250.1; EC137 JX026961.1; hits merged across < 20 kb,
+arrays >= 10 kb). Only horses D and S make the truth. Their ChIPs are enriched (37cen 5.2x and 4.2x input
+genome-wide, the ECA11 domain 31x and 39x), but those of A and C are barely enriched (37cen 1.55x and 1.65x). A
+and C's domains mostly sit on small parts of the same arrays, but each also has a few narrow satellite-free domains
+on chromosomes whose centromere is satellite in D and S (A: chr1 79.1 Mb, chr17 16.9 Mb; C: chr17 2.9 Mb, chrY 17
+Mb), and these would make ECA17 a conflict. Their domains are listed in the `not_used` column. cen1 and EC137 are
+not enriched in D or S (at most 1.3x), so 37cen is the only centromeric family. D and S agree on every chromosome:
+32 satellite domains, clipped to their 37cen arrays (`ECA<n>_sat_37cen`, 0.42-11.9 Mb, array-level as for the
+donkey), and ECA11 satellite-free (`ECA11_satfree`, 27.54-27.90 Mb), where A and C agree too (27.56-27.78). The
+mitochondrion and unplaced contigs are not scored. cdet 0.4.0 hits 32/33 with or without `--skip-caps`
+(mean Jaccard 0.88), missing only ECA11. 37cen's largest locus is at an end on 61% of its chromosomes, so
+`--skip-caps` takes it for a cap. Before the median dispersion term (4a9769d) the flag set it aside, since it
+abutted another satellite family on only 14 of 31 chromosomes, and calls fell to 7/33. Now more families score as
+satellites, it abuts one on 18 of 31 (the rule needs half), and it is kept: a narrow margin.
 
 **mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2, mSymSyn1 (six T2T apes, added 2026-12-12).** Held out when added
 (after the caller was tuned), but no longer: `--skip-caps` was then designed on gorilla, bonobo and chimpanzee, and the
