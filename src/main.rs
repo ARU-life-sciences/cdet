@@ -201,14 +201,19 @@ struct CallArgs {
     /// Skip the scan for a centromeric repeat (transposon) family
     #[arg(long)]
     no_repeats: bool,
-    /// Set aside subterminal satellite caps: families whose largest locus is
-    /// at a chromosome end (within 1 Mb, or 5% of a shorter chromosome) on at
-    /// least half the chromosomes carrying them, as in chimpanzee, gorilla and
-    /// bonobo. Kept when no other family scores as a satellite, or when on
-    /// at least half their chromosomes their largest locus lies within 250 kb
-    /// of a major locus of a satellite family that is not a cap (a telocentric
-    /// centromere beside its pericentromeric satellite, as in the mouse)
+    /// Keep subterminal satellite caps as candidates. By default they are set
+    /// aside: families whose largest locus is at a chromosome end (within 1 Mb,
+    /// or 5% of a shorter chromosome) on at least half the chromosomes carrying
+    /// them, as in chimpanzee, gorilla and bonobo. Caps are kept anyway when no
+    /// other family scores as a satellite, or when on at least half their
+    /// chromosomes their largest locus lies within 250 kb of a major locus of a
+    /// satellite family that is not a cap (a telocentric centromere beside its
+    /// pericentromeric satellite, as in the mouse)
     #[arg(long)]
+    keep_caps: bool,
+    /// Accepted for scripts written for 0.4.0, where setting caps aside was
+    /// opt-in; it is now the default
+    #[arg(long, hide = true, conflicts_with = "keep_caps")]
     skip_caps: bool,
     /// CpG methylation (5mC): aligned reads carrying MM/ML (CRAM, BAM or SAM;
     /// sequence names as in the assembly), or per-CpG methylation named
@@ -377,7 +382,10 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
         );
     }
     if let Some(caps) = &c.caps {
-        step!("subterminal caps (--skip-caps): {}", caps_text(caps, &c.features));
+        step!("subterminal caps: {}", caps_text(caps, &c.features));
+    }
+    if let Some(t) = interior_text(c) {
+        step!("dispersed family {t}");
     }
     let best = fs.iter().find(|f| f.excluded.is_none()).map(|f| f.score).unwrap_or(0.0);
     let prior = c.prior.map(|(p, n)| format!("; clade prior {} ({n})", p.name())).unwrap_or_else(|| {
@@ -390,7 +398,23 @@ fn log_satellite(c: &caller::Calls, lineage: Option<&str>) {
     );
 }
 
-/// The `--skip-caps` decision in words.
+/// The dispersed-family decision in words ([`caller::HOLO_INTERIOR`]).
+fn interior_text(c: &caller::Calls) -> Option<String> {
+    let (f, n) = c.interior?;
+    let base = format!(
+        "F{}: {n:.1} major loci per chromosome beyond the outer {:.0}% at each end (holocentric from {:.0})",
+        f + 1,
+        100.0 * caller::SUBTERMINAL,
+        caller::HOLO_INTERIOR
+    );
+    Some(if c.dispersed {
+        format!("{base}: the centromeric satellite of a monocentric genome, called on its loci beyond those zones")
+    } else {
+        base
+    })
+}
+
+/// The subterminal-cap decision in words.
 fn caps_text(caps: &caller::Caps, feats: &[caller::FamilyFeatures]) -> String {
     if caps.caps.is_empty() {
         return "none".into();
@@ -572,7 +596,7 @@ fn call(a: &CallArgs) -> Result<()> {
     let seqs = r.seqs.clone();
     let is_chrom = caller::chromosomes(&seqs, &descs, a.min_chrom);
     log_chromosomes(&seqs, &descs, &is_chrom, a.min_chrom);
-    let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref(), a.skip_caps);
+    let mut c = caller::call(&r, &seqs, &is_chrom, a.lineage.as_deref(), !a.keep_caps);
     log_satellite(&c, a.lineage.as_deref());
     let out = &a.common.out;
     let sat_class = c.class.clone();
@@ -904,8 +928,15 @@ fn call(a: &CallArgs) -> Result<()> {
             c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
         }
     )?;
+    if !c.related.is_empty() {
+        let t: Vec<String> = c.related.iter().map(|&(f, p, s)| format!("F{} (F{}, {s:.2})", f + 1, p + 1)).collect();
+        writeln!(g, "related_families\t{}", t.join(","))?;
+    }
     if let Some(caps) = &c.caps {
         writeln!(g, "subterminal_caps\t{}", caps_text(caps, &c.features))?;
+    }
+    if let Some(t) = interior_text(&c) {
+        writeln!(g, "dispersed_family\t{t}")?;
     }
     for l in repeat_lines.iter().chain(&hic_lines).chain(&meth_lines) {
         writeln!(g, "{l}")?;

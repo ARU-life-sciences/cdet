@@ -2,7 +2,10 @@
 /runs
 .claude/
 # kept local, not published: internal reports and the ToL farm census
-/docs/
+/docs/*
+!/docs/method.md
+!/docs/output.md
+!/docs/accuracy.md
 /bench/farm_census/
 # third-party raw truth files: download them as bench/truth_raw/SOURCES.md says
 /bench/truth_raw/*.xlsx

@@ -27,8 +27,20 @@ pub const BIN: usize = 5_000;
 pub const MIN_LOCUS_CALLS: u64 = 200;
 /// Flank on each side of a locus (bp), outside satellite arrays.
 pub const FLANK: usize = 500_000;
-/// Dip window and its background (bins): 50 kb against 1 Mb.
+/// Dip window (bins) at low depth, and its background: 50 kb against 1 Mb.
+/// With one mule's HiFi 5mC (~1.7x per haplotype), smaller windows hold a
+/// read or two and the core strayed (lost 1 of 15 CENP-A domains at 20-30 kb).
 pub const DIP_BINS: usize = 10;
+/// Dip window (bins) at [`DEEP`] or more: 20 kb. On the five T2T apes (ONT
+/// CpG tracks, CENP-A domains from DiMeLo-seq, 55-550 kb), the core lay in
+/// the domain on 114 of 121 calls hitting it, against 102 with 50 kb on the
+/// same calls (chimpanzee 22 against 11 of 25: domains of 55-305 kb, median
+/// 145). With related families joining the call ([`crate::caller::RELATED_SHARE`]):
+/// 113 of 117, with `--skip-caps`.
+pub const DIP_BINS_DEEP: usize = 4;
+/// Mean depth (reads per CpG) from which [`DIP_BINS_DEEP`] is used. A
+/// bedGraph has per-site means without counts and is taken as deep.
+pub const DEEP: f64 = 10.0;
 pub const BACKGROUND_BINS: usize = 200;
 /// Fewest calls in a dip window or its background.
 pub const MIN_WINDOW_CALLS: u64 = 20;
@@ -39,6 +51,8 @@ pub struct MethBins {
     modsum: Vec<Vec<f64>>,
     cum_calls: Vec<Vec<u64>>,
     cum_mod: Vec<Vec<f64>>,
+    /// the dip window (bins), [`DIP_BINS`] or [`DIP_BINS_DEEP`]
+    pub dip_bins: usize,
 }
 
 /// What loading saw.
@@ -52,6 +66,11 @@ pub struct MethStats {
     /// records whose MM/ML could not be placed (hard clips, malformed tags)
     pub unplaced: u64,
     pub skipped_lines: u64,
+    /// reference bases covered by the reads used (reads input)
+    pub aligned_bp: u64,
+    /// mean reads per CpG: from aligned bases (reads) or coverage per site
+    /// (bedMethyl, pb-CpG-tools); None for a bedGraph
+    pub depth: Option<f64>,
     pub summary: String,
 }
 
@@ -65,12 +84,12 @@ pub struct LocusMeth {
     pub calls: u64,
 }
 
-/// The deepest dip in a region: 50 kb mean below the 1 Mb mean.
+/// The deepest dip in a region: the window's mean below the 1 Mb mean.
 #[derive(Clone, Copy, Debug)]
 pub struct Dip {
     pub start: usize,
     pub end: usize,
-    /// 1 Mb mean - 50 kb mean (positive = a dip)
+    /// 1 Mb mean - window mean (positive = a dip)
     pub depth: f64,
 }
 
@@ -78,7 +97,14 @@ impl MethBins {
     pub fn new(seqs: &[SeqInfo]) -> Self {
         let calls = seqs.iter().map(|s| vec![0; s.len / BIN + 1]).collect();
         let modsum = seqs.iter().map(|s| vec![0.0; s.len / BIN + 1]).collect();
-        MethBins { calls, modsum, cum_calls: Vec::new(), cum_mod: Vec::new() }
+        MethBins { calls, modsum, cum_calls: Vec::new(), cum_mod: Vec::new(), dip_bins: DIP_BINS }
+    }
+
+    /// Multiplies every bin's summed methylation by `f` (before [`finish`](Self::finish)).
+    pub fn scale(&mut self, f: f64) {
+        for v in self.modsum.iter_mut().flatten() {
+            *v *= f;
+        }
     }
 
     /// Adds `n` calls with summed methylation `m` at `pos` of sequence `seq`.
@@ -194,14 +220,14 @@ impl MethBins {
         Some(LocusMeth { inside, flank, step: flank - inside, calls: ni })
     }
 
-    /// The deepest dip whose window is centred in [start, end): 50 kb mean
-    /// below the 1 Mb mean around it.
+    /// The deepest dip whose window ([`dip_bins`](Self::dip_bins)) is centred
+    /// in [start, end): window mean below the 1 Mb mean around it.
     pub fn dip(&self, seq: usize, start: usize, end: usize) -> Option<Dip> {
         let n = self.nbins(seq);
         let (a, b) = (start / BIN, end.div_ceil(BIN).min(n));
         let mut best: Option<Dip> = None;
         for i in a..b {
-            let w = (i.saturating_sub(DIP_BINS / 2), i + DIP_BINS / 2);
+            let w = (i.saturating_sub(self.dip_bins / 2), i + self.dip_bins / 2);
             let g = (i.saturating_sub(BACKGROUND_BINS / 2), i + BACKGROUND_BINS / 2);
             let (nw, mw) = self.window(seq, w.0, w.1);
             let (ng, mg) = self.window(seq, g.0, g.1);
@@ -245,7 +271,15 @@ fn is_bed(path: &Path) -> bool {
 /// `.bed`, `.bedgraph`, `.bg`, `.bedmethyl`, optionally `.gz`). `fasta`
 /// is the assembly, the reference for CRAM.
 pub fn load(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Result<(MethBins, MethStats)> {
-    let (mut b, st) = if is_bed(path) { load_bed(path, seqs)? } else { load_reads(path, fasta, seqs, min_mapq)? };
+    let bed = is_bed(path);
+    let (mut b, mut st) = if bed { load_bed(path, seqs)? } else { load_reads(path, fasta, seqs, min_mapq)? };
+    if !bed {
+        let total: usize = seqs.iter().map(|s| s.len).sum();
+        st.depth = Some(st.aligned_bp as f64 / total.max(1) as f64);
+    }
+    b.dip_bins = if st.depth.is_none_or(|d| d >= DEEP) { DIP_BINS_DEEP } else { DIP_BINS };
+    let d = st.depth.map_or_else(|| "depth not given (bedGraph)".to_string(), |d| format!("mean depth {d:.1}"));
+    st.summary = format!("{}; {d}: core window {} kb", st.summary, b.dip_bins * BIN / 1000);
     b.finish();
     Ok((b, st))
 }
@@ -380,6 +414,8 @@ fn load_reads(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Resu
                 }
                 if !buf.is_empty() {
                     st.with_calls += 1;
+                    // reference bases covered (M, D, N, =, X)
+                    st.aligned_bp += rec.cigar.iter().filter(|&&c| matches!(c & 0xf, 0 | 2 | 3 | 7 | 8)).map(|&c| u64::from(c >> 4)).sum::<u64>();
                 }
                 st.calls += buf.len() as u64;
                 for &(p, v) in &buf {
@@ -404,6 +440,7 @@ fn load_reads(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Resu
             let mut t = stats.lock().unwrap_or_else(|e| e.into_inner());
             t.records += st.records;
             t.used += st.used;
+            t.aligned_bp += st.aligned_bp;
             t.with_calls += st.with_calls;
             t.calls += st.calls;
             t.low_mapq += st.low_mapq;
@@ -429,15 +466,13 @@ fn load_reads(path: &Path, fasta: &Path, seqs: &[SeqInfo], min_mapq: u8) -> Resu
 /// One line of per-CpG methylation: (calls, summed methylation), or None
 /// for lines to skip (another modification, a haplotype track). Formats:
 /// modkit bedMethyl (code `m`; columns 10-18 tab- or space-separated),
-/// pb-CpG-tools (9 columns; the `Total` track), bedGraph (4 columns,
-/// fraction or percent).
+/// pb-CpG-tools (9 columns; the `Total` track), bedGraph (4 columns: the
+/// value as written, fraction or percent; [`load_bed`] scales the whole file,
+/// since a percent file can hold values of 1 or less).
 pub fn bed_line(f: &[&str]) -> Result<Option<(u64, f64)>> {
     let num = |s: &str| -> Result<f64> { s.trim().parse::<f64>().with_context(|| format!("not a number: {s}")) };
     match f.len() {
-        4 => {
-            let v = num(f[3])?;
-            Ok(Some((1, if v > 1.0 { v / 100.0 } else { v })))
-        }
+        4 => Ok(Some((1, num(f[3])?))),
         9 => {
             if f[4] != "Total" {
                 return Ok(None);
@@ -470,6 +505,8 @@ fn load_bed(path: &Path, seqs: &[SeqInfo]) -> Result<(MethBins, MethStats)> {
     let idx: HashMap<&str, usize> = seqs.iter().enumerate().map(|(i, s)| (s.name.as_str(), i)).collect();
     let mut b = MethBins::new(seqs);
     let mut st = MethStats::default();
+    // bedGraph values: percent if any exceeds 1, else fractions
+    let mut bg_max: Option<f64> = None;
     for (ln, line) in rd.lines().enumerate() {
         let line = line.with_context(|| format!("reading {}", path.display()))?;
         if line.is_empty() || line.starts_with('#') || line.starts_with("track") || line.starts_with("browser") {
@@ -484,6 +521,9 @@ fn load_bed(path: &Path, seqs: &[SeqInfo]) -> Result<(MethBins, MethStats)> {
         let pos: usize = f.get(1).and_then(|x| x.parse().ok()).with_context(|| format!("{} line {}: no start", path.display(), ln + 1))?;
         match bed_line(&f).with_context(|| format!("{} line {}", path.display(), ln + 1))? {
             Some((n, m)) if n > 0 => {
+                if f.len() == 4 {
+                    bg_max = Some(bg_max.map_or(m, |x: f64| x.max(m)));
+                }
                 b.add(s, pos, n, m);
                 st.used += 1;
                 st.calls += n;
@@ -491,7 +531,19 @@ fn load_bed(path: &Path, seqs: &[SeqInfo]) -> Result<(MethBins, MethStats)> {
             _ => st.skipped_lines += 1,
         }
     }
-    st.summary = format!("{} lines; {} CpG sites used, {} calls; {} lines skipped (other sequences, modifications or tracks)", st.records, st.used, st.calls, st.skipped_lines);
+    if bg_max.is_none() && st.used > 0 {
+        // bedMethyl / pb-CpG-tools: calls are reads per site
+        st.depth = Some(st.calls as f64 / st.used as f64);
+    }
+    let scale = match bg_max {
+        Some(x) if x > 1.0 => {
+            b.scale(0.01);
+            "; bedGraph values read as percent"
+        }
+        Some(_) => "; bedGraph values read as fractions",
+        None => "",
+    };
+    st.summary = format!("{} lines; {} CpG sites used, {} calls; {} lines skipped (other sequences, modifications or tracks){scale}", st.records, st.used, st.calls, st.skipped_lines);
     Ok((b, st))
 }
 
@@ -556,9 +608,32 @@ mod tests {
         assert_eq!(bed_line(&pb).unwrap(), Some((12, 9.6)));
         let pbh: Vec<&str> = "chr1\t10\t11\t80.0\thap1\t12\t9.6\t2.4\t80".split('\t').collect();
         assert_eq!(bed_line(&pbh).unwrap(), None);
-        assert_eq!(bed_line(&["chr1", "10", "11", "75"]).unwrap(), Some((1, 0.75)));
+        assert_eq!(bed_line(&["chr1", "10", "11", "75"]).unwrap(), Some((1, 75.0)));
         assert_eq!(bed_line(&["chr1", "10", "11", "0.25"]).unwrap(), Some((1, 0.25)));
         assert!(bed_line(&["chr1", "10", "11", "x", "y"]).is_err());
+    }
+
+    #[test]
+    fn bedgraph_scale_per_file() {
+        // a percent bedGraph with a site at 1% must not read as 100%
+        let seqs = vec![SeqInfo { name: "c".into(), len: 20_000 }];
+        let dir = std::env::temp_dir().join(format!("cdet_bg_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pct = dir.join("p.bedgraph");
+        std::fs::write(&pct, "c\t100\t101\t50\nc\t6000\t6001\t1\n").unwrap();
+        let (b, st) = load(&pct, Path::new("-"), &seqs, 0).unwrap();
+        let v: Vec<(u64, f64)> = b.bins(0).take(2).collect();
+        assert_eq!(v.len(), 2);
+        assert!((v[0].1 - 0.5).abs() < 1e-12 && (v[1].1 - 0.01).abs() < 1e-12, "{v:?}");
+        assert!(st.summary.contains("read as percent"));
+        // a bedGraph gives no depth: taken as deep
+        assert_eq!((st.depth, b.dip_bins), (None, DIP_BINS_DEEP));
+        let frac = dir.join("f.bg");
+        std::fs::write(&frac, "c\t100\t101\t0.5\nc\t6000\t6001\t1\n").unwrap();
+        let (b, _) = load(&frac, Path::new("-"), &seqs, 0).unwrap();
+        let v: Vec<(u64, f64)> = b.bins(0).take(2).collect();
+        assert!((v[0].1 - 0.5).abs() < 1e-12 && (v[1].1 - 1.0).abs() < 1e-12, "{v:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -582,7 +657,14 @@ mod tests {
             let v: Vec<(u64, f64)> = b.bins(0).take(2).collect();
             assert_eq!(v, vec![(10, 8.0), (10, 2.0)]);
             assert_eq!((st.used, st.skipped_lines), (2, 1));
+            // 10 reads per site: deep enough for the small core window
+            assert_eq!((st.depth, b.dip_bins), (Some(10.0), DIP_BINS_DEEP));
         }
+        // 2 reads per site: the 50 kb window
+        let low = dir.join("low.bed");
+        std::fs::write(&low, "c\t100\t101\t50.0\tTotal\t2\t1.0\t1.0\t50\nc\t200\t201\t50.0\tTotal\t2\t1.0\t1.0\t50\n").unwrap();
+        let (b, st) = load(&low, Path::new("-"), &seqs, 0).unwrap();
+        assert_eq!((st.depth, b.dip_bins), (Some(2.0), DIP_BINS));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

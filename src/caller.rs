@@ -27,7 +27,7 @@
 //! number of loci per chromosome). Telomere-motif and
 //! microsatellite (< 10 bp) families never count. An optional lineage prior
 //! (built-in clade table) overrides the evidence for holocentric clades.
-//! With `--skip-caps`, families whose largest locus sits at a chromosome end
+//! By default (not with `--keep-caps`), families whose largest locus sits at a chromosome end
 //! on most chromosomes (subterminal caps: chimpanzee, gorilla, bonobo) are
 //! set aside when another family still scores as a satellite, unless their
 //! largest loci lie next to that family's loci (a telocentric centromere
@@ -37,6 +37,15 @@ use mmsat::{Array, Report, SeqInfo};
 
 /// Arrays of one family on one sequence closer than this form one locus.
 pub const LOCUS_GAP: usize = 100_000;
+/// A family whose consensus shares at least this share of its 12-mers with a
+/// centromeric family's consensus (circular, either strand) is related to it,
+/// and its arrays within [`LOCUS_GAP`] of that family's loci join them as
+/// candidates ([`call_loci`]). In the Sumatran orangutan, active alpha arrays
+/// of 4.7 and 8.7 Mb come out with an 82 or 92 bp period (families F6, F3,
+/// sharing the 171 bp monomer's first 41 bp) and held the CENP-A domain on 3
+/// chromosomes: CENP-A hits 20 -> 23 of 25, no call changed on the other
+/// genomes with truth except locus edges (mean Jaccard 0.373 -> 0.383).
+pub const RELATED_SHARE: f64 = 0.5;
 /// A locus with at least this much satellite is a major locus.
 pub const MAJOR: usize = 20_000;
 /// Families with shorter monomers are microsatellites.
@@ -44,12 +53,12 @@ pub const MIN_CEN_PERIOD: usize = 10;
 /// A locus within this distance of a chromosome end (or 5% of a shorter
 /// chromosome's length) is at the end.
 pub const END_ZONE: usize = 1_000_000;
-/// With `--skip-caps`: a family whose largest locus is at a chromosome end on
+/// Unless `--keep-caps`: a family whose largest locus is at a chromosome end on
 /// at least this share of the chromosomes carrying it is a subterminal cap.
 /// The 32 bp cap satellite of chimpanzee, gorilla and bonobo: 71-88%; the
 /// centromeric families of the benchmark and the six T2T apes: 0-24%.
 pub const CAP_AT_ENDS: f64 = 0.5;
-/// With `--skip-caps`: a cap is kept when, on at least [`ABUT_SHARE`] of
+/// Unless `--keep-caps`: a cap is kept when, on at least [`ABUT_SHARE`] of
 /// the chromosomes carrying it, its largest locus lies within this distance
 /// of a major locus of a satellite family that is not a cap. Mouse minor
 /// satellite to major satellite: C57BL/6J 16 of 16 chromosomes within
@@ -59,6 +68,23 @@ pub const CAP_AT_ENDS: f64 = 0.5;
 pub const ABUT_GAP: usize = 250_000;
 /// See [`ABUT_GAP`].
 pub const ABUT_SHARE: f64 = 0.5;
+/// The outer share of a chromosome at each end where a dispersed family's
+/// loci are subterminal ([`subterminal`], [`HOLO_INTERIOR`]).
+pub const SUBTERMINAL: f64 = 0.05;
+/// A dispersed family ([`holo_satellite`]) marks a holocentric genome only if
+/// it keeps at least this many major loci per chromosome (the mean over the
+/// chromosomes carrying it) beyond the [`SUBTERMINAL`] zones: Luzula sylvatica
+/// 28.3, Rhynchospora breviuscula 39.2, R. pubera 38.6 (24-43 for zones of
+/// 2-10%). The siamang's alpha satellite keeps 5.0 (3-8): blocks at both ends
+/// of 23 of its 26 chromosomes and a few inside, the active array among them.
+/// Below it the family is the centromeric satellite of a monocentric genome,
+/// and each chromosome's call, at low confidence, is its largest locus beyond
+/// the zones: the siamang's active array (CenSat) on 16 of 26 chromosomes,
+/// against 0 when it was classed holocentric (a prototype counting major loci
+/// only: 11, 14, 15 and 19 for zones of 3, 4, 5 and 6%; half the active arrays
+/// are 10-400 kb). Set on this one genome; also takes einkorn TA299's satellite
+/// step (8.6), whose transposon calls win as before.
+pub const HOLO_INTERIOR: f64 = 15.0;
 /// When several families are centromeric, major loci of those families on
 /// a chromosome chained across gaps of at most this form one region, and the
 /// call is the locus of the highest-scoring family in the region of the
@@ -251,15 +277,24 @@ pub struct Calls {
     pub prior: Option<(Prior, &'static str)>,
     pub features: Vec<FamilyFeatures>,
     pub centromeric: Vec<usize>,
+    /// families related to a centromeric one ([`RELATED_SHARE`]): (family,
+    /// centromeric family, 12-mer share); their arrays join its candidate loci
+    pub related: Vec<(usize, usize, f64)>,
     /// in a holocentric genome, the dispersed satellite family taken for
     /// its centromeric units (if any)
     pub holo_family: Option<usize>,
-    /// with `--skip-caps`: the cap families found and whether they were set aside
+    /// the family that passed [`holo_satellite`] and its major loci per
+    /// chromosome beyond the [`SUBTERMINAL`] zones ([`HOLO_INTERIOR`])
+    pub interior: Option<(usize, f64)>,
+    /// that family stayed below [`HOLO_INTERIOR`]: the centromeric satellite
+    /// of a monocentric genome, called on its loci beyond the zones
+    pub dispersed: bool,
+    /// unless `--keep-caps`: the cap families found and whether they were set aside
     pub caps: Option<Caps>,
     pub chroms: Vec<ChromCall>,
 }
 
-/// The `--skip-caps` decision.
+/// The subterminal-cap decision.
 #[derive(Clone, Debug, Default)]
 pub struct Caps {
     /// families scoring as satellites whose largest locus is at a chromosome
@@ -338,6 +373,78 @@ pub fn loci(arrays: &[Array], fams: &[usize], nseq: usize) -> Vec<Vec<Locus>> {
         .collect()
 }
 
+/// Candidate loci for the call: [`loci`] of the centromeric families `fams`,
+/// then each array of a related family ([`RELATED_SHARE`]; `related` holds
+/// (family, centromeric family) pairs) joins the nearest locus within
+/// [`LOCUS_GAP`] that holds an array of its centromeric family. Related
+/// arrays never form or bridge loci of their own, nor join another family's
+/// locus (in the donkey, an F8 array related to F4 lengthened the 37cen
+/// locus of EAS1, which then read as not hypomethylated); loci that then
+/// overlap merge. Each locus lists its arrays of `fams` first (largest
+/// first), so its first array gives the family. Wider gaps were tried for
+/// the call and rejected: joining arrays up to 300 kb apart gained CENP-A
+/// hits where active alpha arrays are split (CHM13 chr3, bonobo chr2 and
+/// chr5, Bornean orangutan chr12), but chained fragments along the arms
+/// elsewhere (donkey chr1's call moved to a 32 Mb field and missed; mouse
+/// calls grew from under 1 Mb to 8-13 Mb), also when both sides had to hold
+/// at least the gap in satellite. Letting related arrays bridge loci of their
+/// own family (every step within [`LOCUS_GAP`]) joined the Sumatran
+/// orangutan's chr21 active array, split by half-period arrays (CENP-A 23 ->
+/// 24/25), but grew five of its calls by 0.8-7.7 Mb (one to 19.6 Mb) and cut
+/// CAST/EiJ's mean Jaccard from 0.695 to 0.536; not adopted.
+pub fn call_loci(arrays: &[Array], fams: &[usize], related: &[(usize, usize)], nseq: usize) -> Vec<Vec<Locus>> {
+    let mut per = loci(arrays, fams, nseq);
+    for (i, a) in arrays.iter().enumerate() {
+        let Some(&(_, parent)) = related.iter().find(|x| x.0 == a.family) else { continue };
+        let d = |l: &Locus| if a.end <= l.start { l.start - a.end } else { a.start.saturating_sub(l.end) };
+        let ok = |l: &Locus| d(l) <= LOCUS_GAP && l.arrays.iter().any(|&j| arrays[j].family == parent);
+        if let Some(l) = per[a.seq].iter_mut().filter(|l| ok(l)).min_by_key(|l| d(l)) {
+            l.start = l.start.min(a.start);
+            l.end = l.end.max(a.end);
+            l.sat_bp += a.len();
+            l.arrays.push(i);
+        }
+    }
+    for ls in per.iter_mut() {
+        ls.sort_by_key(|l| l.start);
+        let mut out: Vec<Locus> = Vec::new();
+        for l in ls.drain(..) {
+            match out.last_mut() {
+                Some(p) if l.start <= p.end => {
+                    p.end = p.end.max(l.end);
+                    p.sat_bp += l.sat_bp;
+                    p.arrays.extend(l.arrays);
+                }
+                _ => out.push(l),
+            }
+        }
+        for l in out.iter_mut() {
+            l.arrays.sort_by_key(|&i| (!fams.contains(&arrays[i].family), std::cmp::Reverse(arrays[i].len())));
+        }
+        *ls = out;
+    }
+    per
+}
+
+/// Share of the 12-mers of consensus `a` (circular, either strand) found in
+/// consensus `b` (circular). Consensus sequences are mmsat-encoded.
+pub fn kmer_share(a: &[u8], b: &[u8]) -> f64 {
+    const K: usize = 12;
+    let circ = |c: &[u8]| -> Vec<u8> {
+        let t = mmsat::seq::decode(c).into_bytes();
+        let mut v = t.clone();
+        v.extend(t.iter().cycle().take(K - 1));
+        v
+    };
+    if a.len() < K || b.len() < K {
+        return 0.0;
+    }
+    let bt = circ(b);
+    let set: std::collections::HashSet<&[u8]> = bt.windows(K).collect();
+    let share = |t: &[u8]| t.windows(K).filter(|w| set.contains(w)).count() as f64 / t.windows(K).count().max(1) as f64;
+    share(&circ(a)).max(share(&circ(&mmsat::seq::revcomp(a))))
+}
+
 fn features(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool]) -> Vec<FamilyFeatures> {
     let nseq = is_chrom.len();
     let nchrom = is_chrom.iter().filter(|&&c| c).count();
@@ -403,7 +510,33 @@ fn holo_satellite(f: &FamilyFeatures) -> bool {
         && f.concentration <= 0.6
 }
 
-/// Subterminal caps (`--skip-caps`): among the families that score as
+/// Is [start, end) in the outer [`SUBTERMINAL`] share of a sequence of
+/// length `len`, at either end?
+pub fn subterminal(start: usize, end: usize, len: usize) -> bool {
+    let z = (SUBTERMINAL * len as f64) as usize;
+    start < z || end + z > len
+}
+
+/// The mean number of major loci of family `f` per chromosome carrying one,
+/// counting only loci beyond the [`SUBTERMINAL`] zones.
+fn interior_loci(arrays: &[Array], seqs: &[SeqInfo], is_chrom: &[bool], f: usize) -> f64 {
+    let per = loci(arrays, &[f], is_chrom.len());
+    let (mut carrying, mut n) = (0usize, 0usize);
+    for (seq, ls) in per.iter().enumerate() {
+        if !is_chrom[seq] || !ls.iter().any(|l| l.sat_bp >= MAJOR) {
+            continue;
+        }
+        carrying += 1;
+        n += ls.iter().filter(|l| l.sat_bp >= MAJOR && !subterminal(l.start, l.end, seqs[seq].len)).count();
+    }
+    if carrying == 0 {
+        0.0
+    } else {
+        n as f64 / carrying as f64
+    }
+}
+
+/// Subterminal caps (set aside unless `--keep-caps`): among the families that score as
 /// satellites (>= 0.25), those whose largest locus is at a chromosome end on
 /// at least [`CAP_AT_ENDS`] of their chromosomes. They are excluded when
 /// another family still scores as a satellite, unless their largest loci lie
@@ -457,6 +590,12 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
     // centromeric satellite of a holocentric genome (Luzula's 124 bp unit,
     // 69 Mb in ~20 loci per chromosome, against a 5 Mb block satellite)
     let holo_family = feats.iter().filter(|f| holo_satellite(f) && f.total_bp >= 2 * best_bp).max_by_key(|f| f.total_bp).map(|f| f.family);
+    // unless it stays dispersed beyond the chromosome ends (the siamang's
+    // alpha satellite: subterminal blocks, active arrays inside)
+    let prior_holo = prior.is_some_and(|(p, _)| p.holocentric());
+    let interior = holo_family.map(|f| (f, interior_loci(&r.arrays, seqs, is_chrom, f)));
+    let dispersed = interior.filter(|&(_, n)| !prior_holo && n < HOLO_INTERIOR);
+    let holo_family = if dispersed.is_some() { None } else { holo_family };
     let holo = holo_family.is_some();
     let (class, confidence, sat) = match prior {
         Some((p, _)) if p.holocentric() => {
@@ -464,11 +603,14 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
             (c.to_string(), Confidence::High, false)
         }
         _ if holo => ("holocentric (dispersed centromeric satellite)".to_string(), Confidence::Medium, false),
+        _ if dispersed.is_some() => ("satellite".to_string(), Confidence::Low, true),
         _ if best >= 0.5 => ("satellite".to_string(), Confidence::High, true),
         _ if best >= 0.25 => ("satellite".to_string(), Confidence::Low, true),
         _ => ("no satellite centromere".to_string(), Confidence::Medium, false),
     };
-    let centromeric: Vec<usize> = if sat {
+    let centromeric: Vec<usize> = if let Some((f, _)) = dispersed {
+        vec![f]
+    } else if sat {
         feats
             .iter()
             .filter(|f| f.excluded.is_none() && f.score >= 0.25f64.max(0.5 * best))
@@ -477,13 +619,34 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
     } else {
         Vec::new()
     };
-    let per = loci(&r.arrays, &centromeric, seqs.len());
+    // families related to a centromeric family join its candidate loci
+    let related: Vec<(usize, usize, f64)> = feats
+        .iter()
+        .filter(|f| f.excluded.is_none() && !centromeric.contains(&f.family))
+        .filter_map(|f| {
+            centromeric
+                .iter()
+                .map(|&c| (f.family, c, kmer_share(&r.families[f.family].consensus, &r.families[c].consensus)))
+                .filter(|x| x.2 >= RELATED_SHARE)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+        })
+        .collect();
+    let rel: Vec<(usize, usize)> = related.iter().map(|x| (x.0, x.1)).collect();
+    let per = call_loci(&r.arrays, &centromeric, &rel, seqs.len());
     let chroms = (0..seqs.len())
         .filter(|&s| is_chrom[s])
         .map(|s| {
             let mut ls = per[s].clone();
-            ls.sort_by_key(|l| std::cmp::Reverse(l.sat_bp));
             let mut note = String::new();
+            if let Some((f, _)) = dispersed {
+                let len = seqs[s].len;
+                let inner = ls.iter().filter(|l| !subterminal(l.start, l.end, len)).count();
+                if inner > 0 && inner < ls.len() {
+                    note = format!("{} subterminal F{} loci set aside (dispersed family)", ls.len() - inner, f + 1);
+                    ls.retain(|l| !subterminal(l.start, l.end, len));
+                }
+            }
+            ls.sort_by_key(|l| std::cmp::Reverse(l.sat_bp));
             if centromeric.len() > 1 {
                 let fam = |l: &Locus| r.arrays[l.arrays[0]].family;
                 let score: Vec<f64> = ls.iter().map(|l| feats[fam(l)].score).collect();
@@ -498,8 +661,13 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
             let alternatives = ls.len().saturating_sub(1);
             let candidates = ls.clone();
             let top = ls.into_iter().next();
+            // a dispersed family's loci differ in size but not in kind: its
+            // calls stay low confidence (siamang high-confidence calls by size
+            // would be right on 8 of 12)
             let confidence = top.as_ref().map(|l| {
-                if l.sat_bp >= 100_000 && l.sat_bp >= 3 * second {
+                if dispersed.is_some() {
+                    Confidence::Low
+                } else if l.sat_bp >= 100_000 && l.sat_bp >= 3 * second {
                     Confidence::High
                 } else if l.sat_bp >= 50_000 && l.sat_bp >= 2 * second {
                     Confidence::Medium
@@ -523,7 +691,7 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
         })
         .collect();
     let holo_family = if class.starts_with("holocentric") { holo_family } else { None };
-    Calls { class, confidence, prior, features: feats, centromeric, holo_family, caps, chroms }
+    Calls { class, confidence, prior, features: feats, centromeric, related, holo_family, interior, dispersed: dispersed.is_some(), caps, chroms }
 }
 
 /// Which sequences are chromosomes: those whose FASTA description names a
@@ -685,6 +853,7 @@ pub fn integrate_repeats(c: &mut Calls, peaks: &[Vec<crate::repeats::Peak>], inf
         c.confidence = Confidence::Medium;
         c.centromeric.clear();
         c.holo_family = None;
+        c.dispersed = false;
     }
     format!("{why}; {}", if repeats_win { "repeat calls" } else { "satellite calls, repeats fill gaps" })
 }
@@ -977,7 +1146,7 @@ mod tests {
     }
 
     fn calls(chroms: Vec<ChromCall>) -> Calls {
-        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), holo_family: None, caps: None, chroms }
+        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), related: Vec::new(), holo_family: None, interior: None, dispersed: false, caps: None, chroms }
     }
 
     fn fam(family: usize, score: f64, at_ends: f64) -> FamilyFeatures {
@@ -1167,6 +1336,93 @@ mod tests {
         assert!(telomeric(&enc(b"CCCTAACCCTAA")));
         assert!(telomeric(&enc(b"TTAGGTTAGGTTAGG")));
         assert!(!telomeric(&enc(b"AAAACACTAACCAACCTTCTTCTTGCTTCTCAAAGCTTTCATGGTGTAGCCAAAG")));
+    }
+
+    #[test]
+    fn related_families_share_kmers() {
+        let enc = mmsat::seq::encode;
+        // Sumatran orangutan alpha satellite (F1, 171 bp) and its half-period F6
+        // (82 bp), consensus sequences from cdet 0.4.0 on mPonAbe1
+        let f1 = enc(b"AAAAACTAGACAGAAGCATTCTCAGAAACTTCTTTGTGATGTGTGCATTCAACTCACAGAGTTGAACCTTCCTTTTGATAGAGCAGTTTTGAAACACTCTTTTTGTAGAATCTGCAAGTGTATATTTGGAGCGCTTTGAGGCCTATGGTGGAAAAGGAAATATCTTCACAT");
+        let f6 = enc(b"AAAAACTAGACAGAAGCATTCTCAGAAACTTCTTTGTGATGAGTGCATTCAGCCTATGCTGGAAAAGGAAATATCTTCACAT");
+        assert!(kmer_share(&f6, &f1) >= RELATED_SHARE);
+        // either strand, any rotation
+        let rc = mmsat::seq::revcomp(&f6);
+        let rot: Vec<u8> = rc[30..].iter().chain(&rc[..30]).copied().collect();
+        assert!((kmer_share(&rot, &f1) - kmer_share(&f6, &f1)).abs() < 1e-9);
+        // an unrelated satellite: the mouse minor satellite (GenBank X14462.1)
+        let minor = enc(b"GGAAAATGATAAAAACCTACACTGTAGAACATATTAGATGAGTGAGTTACACTGAAAAACACATTCGTTGGAAACCGGCATTGTAGAACAGTGTATATCAATGAGTTACAATTAGAAACAT");
+        assert!(kmer_share(&minor, &f1) < 0.1);
+        assert_eq!(kmer_share(&enc(b"ACGT"), &f1), 0.0);
+    }
+
+    fn arr(family: usize, start: usize, end: usize) -> Array {
+        Array {
+            seq: 0,
+            start,
+            end,
+            consensus: Vec::new(),
+            consensus_family: Vec::new(),
+            hor_unit: None,
+            period_est: mmsat::period::PeriodEst { top: 171, fund: 171, mult: 1, top_count: 1, n: 1 },
+            copies: Vec::new(),
+            summary: None,
+            score: 0.0,
+            family,
+            strand: true,
+            hor: None,
+            gc: 0.4,
+            detector: Default::default(),
+            stats: None,
+        }
+    }
+
+    #[test]
+    fn related_arrays_attach_but_never_bridge() {
+        // families 0 and 3 centromeric, 1 related to 0, 4 related to 3, 2 unrelated
+        let a = vec![
+            arr(0, 1_000_000, 2_000_000),
+            arr(1, 2_050_000, 3_000_000), // 50 kb away: joins
+            arr(0, 3_150_000, 3_200_000), // 150 kb from the related array: its own locus
+            arr(1, 5_000_000, 6_000_000), // far from any locus: dropped
+            arr(2, 1_000_000, 9_000_000), // unrelated: never joins
+            arr(3, 7_000_000, 7_500_000),
+            arr(1, 7_520_000, 7_600_000), // beside family 3's locus, not its own: dropped
+            arr(4, 6_950_000, 6_990_000), // beside its own family's locus: joins
+        ];
+        let per = call_loci(&a, &[0, 3], &[(1, 0), (4, 3)], 1);
+        let got: Vec<(usize, usize, usize, usize)> = per[0].iter().map(|l| (l.start, l.end, l.sat_bp, l.arrays[0])).collect();
+        assert_eq!(got, vec![(1_000_000, 3_000_000, 1_950_000, 0), (3_150_000, 3_200_000, 50_000, 2), (6_950_000, 7_500_000, 540_000, 5)]);
+        // without related families: the 0.4.0 loci
+        let plain = call_loci(&a, &[0, 3], &[], 1);
+        assert_eq!(plain[0].len(), 3);
+        assert_eq!((plain[0][0].start, plain[0][0].end), (1_000_000, 2_000_000));
+    }
+
+    #[test]
+    fn subterminal_zones_and_interior_loci() {
+        let mb = 1_000_000;
+        assert!(subterminal(0, 10, 100 * mb));
+        assert!(subterminal(4_900_000, 6 * mb, 100 * mb));
+        assert!(!subterminal(5 * mb, 6 * mb, 100 * mb));
+        assert!(!subterminal(90 * mb, 95 * mb, 100 * mb));
+        assert!(subterminal(90 * mb, 95_000_001, 100 * mb));
+        // family 0 on one 100 Mb chromosome: blocks in both 5 Mb end zones,
+        // three major loci inside, one minor locus inside; family 1 elsewhere
+        let a = vec![
+            arr(0, 100_000, 3 * mb),
+            arr(0, 20 * mb, 20 * mb + 50_000),
+            arr(0, 40 * mb, 40 * mb + 30_000),
+            arr(0, 60 * mb, 60 * mb + 20_000),
+            arr(0, 70 * mb, 70 * mb + 5_000),
+            arr(0, 97 * mb, 99 * mb),
+            arr(1, 50 * mb, 51 * mb),
+        ];
+        let seqs = vec![SeqInfo { name: "c".into(), len: 100 * mb }];
+        assert_eq!(interior_loci(&a, &seqs, &[true], 0), 3.0);
+        assert_eq!(interior_loci(&a, &seqs, &[true], 1), 1.0);
+        assert_eq!(interior_loci(&a, &seqs, &[false], 0), 0.0);
+        assert_eq!(interior_loci(&a, &seqs, &[true], 2), 0.0);
     }
 }
 
