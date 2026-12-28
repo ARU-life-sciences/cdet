@@ -226,8 +226,8 @@ Wlodzimierz et al. Supp Table 3 also lists CEN178 arrays for Col-0, Ler-0, Cvi-0
 authors' assembly files, which are not the GenBank ones; they are not used.
 
 **mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2, mSymSyn1 (six T2T apes, added 2026-12-12).** Held out when added
-(after the caller was tuned), but no longer: `--skip-caps` was then designed on gorilla, bonobo and chimpanzee, and the
-median in the dispersion term on the orangutans. Gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan (T2T-Primates
+(after the caller was tuned), but no longer: setting caps aside was then designed on gorilla, bonobo and chimpanzee, the
+median in the dispersion term on the orangutans, and the dispersed-family rule (`HOLO_INTERIOR`) on the siamang. Gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan (T2T-Primates
 v2.0) and siamang (v2.1). Truth is the CenSat v2.0 annotation from GenomeArk (`<asm>_CenSat_v2.0.bb`, CC0;
 github.com/marbl/Primates), converted with kentUtils `bigBedToBed`. Each chromosome's active alpha-satellite HOR array
 is named `active_hor(...)` and becomes kind `active_hor`; every other class becomes `censat_<class>` as for CHM13, with
