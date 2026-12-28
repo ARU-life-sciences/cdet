@@ -69,7 +69,7 @@ The satellite engine is [mmsat](https://docs.rs/mmsat), a standalone library wit
    - Each candidate locus gets a step: methylation in the 500 kb flanks (outside arrays) minus inside its arrays.
    - Whether methylation is trusted is decided per genome: at least 5 calls per bin, genome mean at least 0.10, and on the chromosomes whose call is certain without it (largest locus, high confidence), methylation must pick that call at least 0.25 more often than chance, on at least 3 chromosomes.
    - If trusted, it only moves satellite calls among the centromeric families' loci. A size-only call is replaced by a candidate with a step at least 0.05, at least 0.05 above the call's, and lower methylation inside. Where Hi-C chose a smaller locus, methylation siding with the largest restores it. Calls that size and Hi-C agree on never move. Agreement adds `+meth` to the source.
-   - Every call gets a core: the 50 kb window inside it that falls furthest below the surrounding 1 Mb. Methylation does not create calls: a genome-wide scan for the deepest dip does not find centromeres (in the donkey, the arms hold real dips as deep).
+   - Every call gets a core: the window inside it that falls furthest below the surrounding 1 Mb, 20 kb with deep data (reads at 10x or more, or a per-CpG table) and 50 kb with shallow reads. Methylation does not create calls: a genome-wide scan for the deepest dip does not find centromeres (in the donkey, the arms hold real dips as deep).
    - Expect few changes. In the donkey it fixed 2 of the 18 wrong calls with Hi-C and 1 of 17 without; most of the rest are satellite-free centromeres, which it cannot reach. Treat it as a tiebreaker between satellite arrays (see [Limits](#limits)).
 
 ## Outputs (`-o PREFIX`)
@@ -94,7 +94,7 @@ Chromosomes are the sequences whose FASTA description names a chromosome (ToL IN
 
 ## Performance and accuracy
 
-Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures are from 2026-11-30.
+Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures are from 2026-11-30; rows added later give their date.
 
 | | |
 |---|---|
@@ -103,13 +103,15 @@ Benchmarks are in [bench/](bench/README.md); scoring uses `cdet eval`. Figures a
 | Centromere calls | CHM13 23/24 (chr3: a larger inactive array wins); maize Mo17 8/10 against CENH3 (CEN5 and CEN8 have no CentC) |
 | TE centromeres, Hi-C only | *Ailanthus* 31/32, *Geum* 21/21 chromosomes overlap the CAP atlas regions |
 | Six T2T apes, active α-satellite arrays (added 2026-12-12) | Chimpanzee 25/25, gorilla 24/25, bonobo 22/25 with `--skip-caps`, which was designed on them (8, 5, 17 without); Sumatran and Bornean orangutan 24/25 and 23/25 (mean Jaccard 0.79 and 0.78), with the median dispersion term, which was designed on them (19 and 20 from the transposon route before); siamang 0/26 |
+| Five T2T apes, CENP-A domains from DiMeLo-seq on the repaired assemblies (added 2026-12-27; design data) | 117/125 with `--skip-caps` (gorilla 24, bonobo 22, chimpanzee 25, both orangutans 23); with `--meth` and the lab's ONT CpG tracks, the core lies inside the 55-550 kb domain on 113 |
+| *Arabidopsis*, seven accessions, CENH3 domains re-called from ChIP (held out, added 2026-12-27) | 35/35 with or without `--skip-caps`; calls cover the whole CEN178 array, of which CENH3 holds a part (mean Jaccard 0.44-0.99 per accession) |
 | Mouse T2T (telocentric), minor satellite array at the chromosome start (added 2026-12-16) | C57BL/6J 15/16, CAST/EiJ 16/20, the same with `--skip-caps`; the rule that picks the better family beside a larger one was designed on them. Misses: a minor array 10 Mb in (C57BL/6J chr2), an interstitial minor array (CAST/EiJ chr1, chr2) and major satellite more than 2 Mb from the minor array (CAST/EiJ chr19, chrX) |
 | Horse T2T, CENP-A domains re-called from two horses' ChIP (held out, added 2026-12-17) | 32/33 with or without `--skip-caps` (mean Jaccard 0.88); the miss is ECA11, the satellite-free centromere. Before the median dispersion term `--skip-caps` set the 37cen satellite aside, as it starts 18 acrocentric chromosomes, and got 7/33 |
 | Genome classes | 13/13 benchmark genomes; the 6 holocentric genomes in a 26-genome ToL panel show no centromere clustering |
 | Speed, Kew-1 (135 Mb) | 2.7 s on 16 threads; 19 CPU-s, against FasTAN 69 and TRASH_2 9,852 |
 | Speed, CHM13 (3.1 Gb) | about 1 min on 24 threads, 2.4 GB (1.1 GB on 4 threads) |
 | Hi-C from raw pairs | Kew-1 352M pairs in 1 min 9 s, *Geum* 461M in 2 min 6 s (24 threads, whole `cdet call`) |
-| CpG methylation | Donkey (one mule HiFi cell, ~1.7x per haplotype): 13 -> 15/31 CENP-A domains with Hi-C, 14 -> 15 without, none lost (measured on the genome the rules were tuned on; see Limits); cores inside the domain on 14 of 15 hits; mule BAM (7.6 GB) read in 32 s on 7 threads. CHM13 public CpG track: judged uninformative, calls unchanged |
+| CpG methylation | Donkey (one mule HiFi cell, ~1.7x per haplotype): 13 -> 15/31 CENP-A domains with Hi-C, 14 -> 15 without, none lost, in 0.2.0 (measured on the genome the rules were tuned on; see Limits; since 0.4.0's caller changes 14/31 both ways); cores inside the domain on 14 of 15 hits; mule BAM (7.6 GB) read in 32 s on 7 threads. CHM13 public CpG track: judged uninformative, calls unchanged |
 
 ## Limits
 

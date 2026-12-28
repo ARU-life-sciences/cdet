@@ -904,6 +904,10 @@ fn call(a: &CallArgs) -> Result<()> {
             c.centromeric.iter().map(|f| format!("F{}", f + 1)).collect::<Vec<_>>().join(",")
         }
     )?;
+    if !c.related.is_empty() {
+        let t: Vec<String> = c.related.iter().map(|&(f, p, s)| format!("F{} (F{}, {s:.2})", f + 1, p + 1)).collect();
+        writeln!(g, "related_families\t{}", t.join(","))?;
+    }
     if let Some(caps) = &c.caps {
         writeln!(g, "subterminal_caps\t{}", caps_text(caps, &c.features))?;
     }

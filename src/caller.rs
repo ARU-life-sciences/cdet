@@ -37,6 +37,15 @@ use mmsat::{Array, Report, SeqInfo};
 
 /// Arrays of one family on one sequence closer than this form one locus.
 pub const LOCUS_GAP: usize = 100_000;
+/// A family whose consensus shares at least this share of its 12-mers with a
+/// centromeric family's consensus (circular, either strand) is related to it,
+/// and its arrays within [`LOCUS_GAP`] of that family's loci join them as
+/// candidates ([`call_loci`]). In the Sumatran orangutan, active alpha arrays
+/// of 4.7 and 8.7 Mb come out with an 82 or 92 bp period (families F6, F3,
+/// sharing the 171 bp monomer's first 41 bp) and held the CENP-A domain on 3
+/// chromosomes: CENP-A hits 20 -> 23 of 25, no call changed on the other
+/// genomes with truth except locus edges (mean Jaccard 0.373 -> 0.383).
+pub const RELATED_SHARE: f64 = 0.5;
 /// A locus with at least this much satellite is a major locus.
 pub const MAJOR: usize = 20_000;
 /// Families with shorter monomers are microsatellites.
@@ -251,6 +260,9 @@ pub struct Calls {
     pub prior: Option<(Prior, &'static str)>,
     pub features: Vec<FamilyFeatures>,
     pub centromeric: Vec<usize>,
+    /// families related to a centromeric one ([`RELATED_SHARE`]): (family,
+    /// centromeric family, 12-mer share); their arrays join its candidate loci
+    pub related: Vec<(usize, usize, f64)>,
     /// in a holocentric genome, the dispersed satellite family taken for
     /// its centromeric units (if any)
     pub holo_family: Option<usize>,
@@ -336,6 +348,78 @@ pub fn loci(arrays: &[Array], fams: &[usize], nseq: usize) -> Vec<Vec<Locus>> {
             out
         })
         .collect()
+}
+
+/// Candidate loci for the call: [`loci`] of the centromeric families `fams`,
+/// then each array of a related family ([`RELATED_SHARE`]; `related` holds
+/// (family, centromeric family) pairs) joins the nearest locus within
+/// [`LOCUS_GAP`] that holds an array of its centromeric family. Related
+/// arrays never form or bridge loci of their own, nor join another family's
+/// locus (in the donkey, an F8 array related to F4 lengthened the 37cen
+/// locus of EAS1, which then read as not hypomethylated); loci that then
+/// overlap merge. Each locus lists its arrays of `fams` first (largest
+/// first), so its first array gives the family. Wider gaps were tried for
+/// the call and rejected: joining arrays up to 300 kb apart gained CENP-A
+/// hits where active alpha arrays are split (CHM13 chr3, bonobo chr2 and
+/// chr5, Bornean orangutan chr12), but chained fragments along the arms
+/// elsewhere (donkey chr1's call moved to a 32 Mb field and missed; mouse
+/// calls grew from under 1 Mb to 8-13 Mb), also when both sides had to hold
+/// at least the gap in satellite. Letting related arrays bridge loci of their
+/// own family (every step within [`LOCUS_GAP`]) joined the Sumatran
+/// orangutan's chr21 active array, split by half-period arrays (CENP-A 23 ->
+/// 24/25), but grew five of its calls by 0.8-7.7 Mb (one to 19.6 Mb) and cut
+/// CAST/EiJ's mean Jaccard from 0.695 to 0.536; not adopted.
+pub fn call_loci(arrays: &[Array], fams: &[usize], related: &[(usize, usize)], nseq: usize) -> Vec<Vec<Locus>> {
+    let mut per = loci(arrays, fams, nseq);
+    for (i, a) in arrays.iter().enumerate() {
+        let Some(&(_, parent)) = related.iter().find(|x| x.0 == a.family) else { continue };
+        let d = |l: &Locus| if a.end <= l.start { l.start - a.end } else { a.start.saturating_sub(l.end) };
+        let ok = |l: &Locus| d(l) <= LOCUS_GAP && l.arrays.iter().any(|&j| arrays[j].family == parent);
+        if let Some(l) = per[a.seq].iter_mut().filter(|l| ok(l)).min_by_key(|l| d(l)) {
+            l.start = l.start.min(a.start);
+            l.end = l.end.max(a.end);
+            l.sat_bp += a.len();
+            l.arrays.push(i);
+        }
+    }
+    for ls in per.iter_mut() {
+        ls.sort_by_key(|l| l.start);
+        let mut out: Vec<Locus> = Vec::new();
+        for l in ls.drain(..) {
+            match out.last_mut() {
+                Some(p) if l.start <= p.end => {
+                    p.end = p.end.max(l.end);
+                    p.sat_bp += l.sat_bp;
+                    p.arrays.extend(l.arrays);
+                }
+                _ => out.push(l),
+            }
+        }
+        for l in out.iter_mut() {
+            l.arrays.sort_by_key(|&i| (!fams.contains(&arrays[i].family), std::cmp::Reverse(arrays[i].len())));
+        }
+        *ls = out;
+    }
+    per
+}
+
+/// Share of the 12-mers of consensus `a` (circular, either strand) found in
+/// consensus `b` (circular). Consensus sequences are mmsat-encoded.
+pub fn kmer_share(a: &[u8], b: &[u8]) -> f64 {
+    const K: usize = 12;
+    let circ = |c: &[u8]| -> Vec<u8> {
+        let t = mmsat::seq::decode(c).into_bytes();
+        let mut v = t.clone();
+        v.extend(t.iter().cycle().take(K - 1));
+        v
+    };
+    if a.len() < K || b.len() < K {
+        return 0.0;
+    }
+    let bt = circ(b);
+    let set: std::collections::HashSet<&[u8]> = bt.windows(K).collect();
+    let share = |t: &[u8]| t.windows(K).filter(|w| set.contains(w)).count() as f64 / t.windows(K).count().max(1) as f64;
+    share(&circ(a)).max(share(&circ(&mmsat::seq::revcomp(a))))
 }
 
 fn features(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool]) -> Vec<FamilyFeatures> {
@@ -477,7 +561,20 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
     } else {
         Vec::new()
     };
-    let per = loci(&r.arrays, &centromeric, seqs.len());
+    // families related to a centromeric family join its candidate loci
+    let related: Vec<(usize, usize, f64)> = feats
+        .iter()
+        .filter(|f| f.excluded.is_none() && !centromeric.contains(&f.family))
+        .filter_map(|f| {
+            centromeric
+                .iter()
+                .map(|&c| (f.family, c, kmer_share(&r.families[f.family].consensus, &r.families[c].consensus)))
+                .filter(|x| x.2 >= RELATED_SHARE)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+        })
+        .collect();
+    let rel: Vec<(usize, usize)> = related.iter().map(|x| (x.0, x.1)).collect();
+    let per = call_loci(&r.arrays, &centromeric, &rel, seqs.len());
     let chroms = (0..seqs.len())
         .filter(|&s| is_chrom[s])
         .map(|s| {
@@ -523,7 +620,7 @@ pub fn call(r: &Report, seqs: &[SeqInfo], is_chrom: &[bool], lineage: Option<&st
         })
         .collect();
     let holo_family = if class.starts_with("holocentric") { holo_family } else { None };
-    Calls { class, confidence, prior, features: feats, centromeric, holo_family, caps, chroms }
+    Calls { class, confidence, prior, features: feats, centromeric, related, holo_family, caps, chroms }
 }
 
 /// Which sequences are chromosomes: those whose FASTA description names a
@@ -977,7 +1074,7 @@ mod tests {
     }
 
     fn calls(chroms: Vec<ChromCall>) -> Calls {
-        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), holo_family: None, caps: None, chroms }
+        Calls { class: "satellite".into(), confidence: Confidence::High, prior: None, features: Vec::new(), centromeric: Vec::new(), related: Vec::new(), holo_family: None, caps: None, chroms }
     }
 
     fn fam(family: usize, score: f64, at_ends: f64) -> FamilyFeatures {
@@ -1167,6 +1264,67 @@ mod tests {
         assert!(telomeric(&enc(b"CCCTAACCCTAA")));
         assert!(telomeric(&enc(b"TTAGGTTAGGTTAGG")));
         assert!(!telomeric(&enc(b"AAAACACTAACCAACCTTCTTCTTGCTTCTCAAAGCTTTCATGGTGTAGCCAAAG")));
+    }
+
+    #[test]
+    fn related_families_share_kmers() {
+        let enc = mmsat::seq::encode;
+        // Sumatran orangutan alpha satellite (F1, 171 bp) and its half-period F6
+        // (82 bp), consensus sequences from cdet 0.4.0 on mPonAbe1
+        let f1 = enc(b"AAAAACTAGACAGAAGCATTCTCAGAAACTTCTTTGTGATGTGTGCATTCAACTCACAGAGTTGAACCTTCCTTTTGATAGAGCAGTTTTGAAACACTCTTTTTGTAGAATCTGCAAGTGTATATTTGGAGCGCTTTGAGGCCTATGGTGGAAAAGGAAATATCTTCACAT");
+        let f6 = enc(b"AAAAACTAGACAGAAGCATTCTCAGAAACTTCTTTGTGATGAGTGCATTCAGCCTATGCTGGAAAAGGAAATATCTTCACAT");
+        assert!(kmer_share(&f6, &f1) >= RELATED_SHARE);
+        // either strand, any rotation
+        let rc = mmsat::seq::revcomp(&f6);
+        let rot: Vec<u8> = rc[30..].iter().chain(&rc[..30]).copied().collect();
+        assert!((kmer_share(&rot, &f1) - kmer_share(&f6, &f1)).abs() < 1e-9);
+        // an unrelated satellite: the mouse minor satellite (GenBank X14462.1)
+        let minor = enc(b"GGAAAATGATAAAAACCTACACTGTAGAACATATTAGATGAGTGAGTTACACTGAAAAACACATTCGTTGGAAACCGGCATTGTAGAACAGTGTATATCAATGAGTTACAATTAGAAACAT");
+        assert!(kmer_share(&minor, &f1) < 0.1);
+        assert_eq!(kmer_share(&enc(b"ACGT"), &f1), 0.0);
+    }
+
+    fn arr(family: usize, start: usize, end: usize) -> Array {
+        Array {
+            seq: 0,
+            start,
+            end,
+            consensus: Vec::new(),
+            consensus_family: Vec::new(),
+            hor_unit: None,
+            period_est: mmsat::period::PeriodEst { top: 171, fund: 171, mult: 1, top_count: 1, n: 1 },
+            copies: Vec::new(),
+            summary: None,
+            score: 0.0,
+            family,
+            strand: true,
+            hor: None,
+            gc: 0.4,
+            detector: Default::default(),
+            stats: None,
+        }
+    }
+
+    #[test]
+    fn related_arrays_attach_but_never_bridge() {
+        // families 0 and 3 centromeric, 1 related to 0, 4 related to 3, 2 unrelated
+        let a = vec![
+            arr(0, 1_000_000, 2_000_000),
+            arr(1, 2_050_000, 3_000_000), // 50 kb away: joins
+            arr(0, 3_150_000, 3_200_000), // 150 kb from the related array: its own locus
+            arr(1, 5_000_000, 6_000_000), // far from any locus: dropped
+            arr(2, 1_000_000, 9_000_000), // unrelated: never joins
+            arr(3, 7_000_000, 7_500_000),
+            arr(1, 7_520_000, 7_600_000), // beside family 3's locus, not its own: dropped
+            arr(4, 6_950_000, 6_990_000), // beside its own family's locus: joins
+        ];
+        let per = call_loci(&a, &[0, 3], &[(1, 0), (4, 3)], 1);
+        let got: Vec<(usize, usize, usize, usize)> = per[0].iter().map(|l| (l.start, l.end, l.sat_bp, l.arrays[0])).collect();
+        assert_eq!(got, vec![(1_000_000, 3_000_000, 1_950_000, 0), (3_150_000, 3_200_000, 50_000, 2), (6_950_000, 7_500_000, 540_000, 5)]);
+        // without related families: the 0.4.0 loci
+        let plain = call_loci(&a, &[0, 3], &[], 1);
+        assert_eq!(plain[0].len(), 3);
+        assert_eq!((plain[0][0].start, plain[0][0].end), (1_000_000, 2_000_000));
     }
 }
 
