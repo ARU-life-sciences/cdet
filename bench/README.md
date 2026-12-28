@@ -63,14 +63,15 @@ Non-ToL assemblies are in `/lustre/scratch122/tol/teams/blaxter/users/mb39/cdet/
 | `array` | centromeric satellite array as published | ddAraThal4.1 (CEN178), mo17_t2t (CentC) |
 | `active_hor` | live alpha-satellite HOR array (CHM13: censat name `...H#L`, all members live; apes: CenSat `active_hor(...)`) | chm13v2.0, the six apes |
 | `censat_<class>` | other CHM13 censat classes: hor, dhor, mon, hsat1A, hsat1B, hsat2, hsat3, bsat, gsat, ct (transition), rDNA, other (censat_*); apes add e.g. subTerm, mon_hor, subTerm_mon_hor, cenSat | chm13v2.0, the six apes |
-| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1, donkey_t2t and horse_t2t (both re-called) |
+| `cenh3` | CENH3/CENP-A/Cse4 ChIP-defined domain | mo17_t2t, calb_A22, einkorn_TA299, einkorn_TA10622, lpLuzSylv1.1, donkey_t2t, horse_t2t and the seven ath_ accessions (re-called) |
+| `cenpa`, `cdr`, `hor_array` | CENP-A domain from DiMeLo-seq, the CDR cluster in it, and the active HOR (SF) array | the five `_rep` apes |
 | `point` | point centromere (CDEI-III) | sacCer_R64 |
 | `regional`, `core`, `imr` | S. pombe whole centromere, central core (cnt), inner repeats | spombe_ASM294v2 |
 | `cen_region` | author-drawn centromere region (TE centromeres, CAP atlas; mouse: Keane et al. Supp Table 13, mostly major satellite) | drGeuUrba1.1, drAilAlti1.1, the two mice |
 | `minor_cen`, `minor_other` | mouse minor satellite arrays found by BLAST: the one nearest the chromosome start (the telocentric centromere), and the rest | mouse_C57BL6J_t2t, mouse_CASTEiJ_t2t |
 
-For locus scoring use `active_hor` (CHM13, apes), `minor_cen` (mice), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey, horse), `point`, `regional`,
-`cen_region`; for core scoring use `cenh3` (Mo17) and `core` (S. pombe).
+For locus scoring use `active_hor` (CHM13, apes), `cenpa` (repaired apes), `minor_cen` (mice), `array` (Arabidopsis), `cenh3` (Mo17, Candida, einkorn, donkey, horse, ath_), `point`, `regional`,
+`cen_region`; for core scoring use `cenpa` (repaired apes), `cenh3` (Mo17) and `core` (S. pombe).
 
 ## Per-set provenance and caveats
 
@@ -205,6 +206,25 @@ mitochondrion and unplaced contigs are not scored. cdet 0.4.0 hits 32/33 with or
 abutted another satellite family on only 14 of 31 chromosomes, and calls fell to 7/33. Now more families score as
 satellites, it abuts one on 18 of 31 (the rule needs half), and it is kept: a narrow margin.
 
+**ath_Col0, ath_Ler0, ath_Cvi0, ath_Tanz1, ath_Rab1, ath_Elk3, ath_Jm0 (seven A. thaliana accessions, added
+2026-12-27; held out).** Each accession's own GenBank assembly (GCA_023115395.1 for Col-0, GCA_946406525.1 Ler-0,
+GCA_946414125.1 Cvi-0, GCA_946409825.1 Tanz-1, GCA_946406895.1 Rabacal-1, GCA_977880155.1 Elk-3, GCA_977880165.1 Jm-0;
+in `assemblies/arabidopsis/`), with CENH3 ChIP and input from the same accession: Col-0, Ler-0, Cvi-0 and Tanz-1 from
+Wlodzimierz et al. 2023 (PRJEB54889), Rabacal-1, Elk-3 and Jm-0 from a Genetics 2026 study (PRJEB94185). The papers
+give no domain coordinates on these assemblies, so the truth is a **re-call**, as for the horse
+(`arabidopsis_cenh3/` on Lustre): the first 10M pairs of each run mapped with `minimap2 -x sr` to the accession's
+assembly, read-1 fragment starts in 1 kb bins, single-bin spikes replaced by the local median, then 10 kb bins and the
+maximum-sum segment of ChIP - 2 x expected per chromosome, from all reads (MAPQ >= 0, since the arrays are where
+MAPQ is lowest). Every chromosome has one clear domain: 5.7-57x input (Jm-0 2.8-4.8x), the runner-up segment at
+least 1 Mb away holds under 1% of the excess on 34 of 35 chromosomes (6% on Rabacal-1 chromosome 3), and the
+MAPQ >= 20 domains overlap them on all 35 (median Jaccard 0.84; wider on 32). Every domain is on a CEN178 array (178 bp period;
+CEN178 k-mer density above 0.2 in at least 90% of its 5 kb bins), and no assembly gap lies within 280 kb of one. Domains are 1.05-5.7 Mb
+(Rabacal-1 and Elk-3 2.5-5.7 Mb). CENH3 occupies part of each array: CEN178 runs on past the domain edges, so a call
+of the whole array covers the domain but overshoots it. The set was scored only after the related-family and `--meth`
+changes were frozen, and is the held-out test of them. Kew-1 (ddAraThal4.1) keeps its published CEN178 arrays.
+Wlodzimierz et al. Supp Table 3 also lists CEN178 arrays for Col-0, Ler-0, Cvi-0, Rabacal-1 and Tanz-1, but on the
+authors' assembly files, which are not the GenBank ones; they are not used.
+
 **mGorGor1, mPanPan1, mPanTro3, mPonAbe1, mPonPyg2, mSymSyn1 (six T2T apes, added 2026-12-12).** Held out when added
 (after the caller was tuned), but no longer: `--skip-caps` was then designed on gorilla, bonobo and chimpanzee, and the
 median in the dispersion term on the orangutans. Gorilla, bonobo, chimpanzee, Sumatran and Bornean orangutan (T2T-Primates
@@ -218,8 +238,27 @@ bonobo and chimpanzee chr4 are split). The bonobo and Sumatran orangutan FASTAs 
 `_random` pieces, none with an active array. Gorilla, bonobo and chimpanzee have large 32 bp StSat (pCht) caps at most
 chromosome ends (`censat_subTerm`). The siamang has subterminal alpha arrays (`censat_subTerm_mon_hor`), typically
 3.8 Mb, larger than its active arrays (typically 1 Mb). In the orangutans the other alpha arrays are only classed
-`mon/hor`. Score calls with `--kinds active_hor`. CDR-Finder calls and CENP-A CUT&RUN exist for the five
-non-gibbon apes (`truth_raw/SOURCES.md`) but are not used.
+`mon/hor`. Score calls with `--kinds active_hor`. The CENP-A data for the five non-gibbon apes are used in the
+`_rep` sets below, on the repaired assemblies.
+
+**mGorGor1_rep, mPanPan1_rep, mPanTro3_rep, mPonAbe1_rep, mPonPyg2_rep (CENP-A on the repaired apes, added
+2026-12-27; design data).** The Eichler lab publishes CENP-A DiMeLo-seq, CENP-A CUT&RUN, CDR-Finder v1.3 calls, ONT
+CpG methylation and SF (active HOR) arrays for these five apes, but on their frozen repaired diploid assemblies, not
+the GenomeArk primaries. `scripts/fetch_ape_repaired.sh` takes from each repaired assembly the chromosomes the primary
+holds (same names, one haplotype each; HTTP range requests on the lab's single-line FASTA). The repairs change
+sequence inside some centromeres, so these are separate assemblies with their own truth. `scripts/ape_cenpa_domains.py`
+calls one CENP-A domain per chromosome from DiMeLo-seq alone (5 kb bins of CENP-A minus no-antibody 6mA): the
+maximum-sum run above the centromeric region's median + 1.5, searched within the SF array +- 100 kb (on chimpanzee
+chr10 the region's strongest run lies 0.4 Mb outside the array, with weak CUT&RUN and no CDR). DiMeLo is independent of
+CpG methylation, so the domains can score `--meth` cores. A domain is `cenpa` if its DiMeLo mean exceeds the rest of
+the region by at least 1 and it overlaps the CDR cluster or has CUT&RUN at least 1.5x the rest; all 125 pass (DiMeLo
+difference at least 1.9; every domain overlaps a CDR cluster and lies in the SF array; CUT&RUN 1.5x on 120). Domains are
+55-550 kb (median 210; chimpanzee median 145, Sumatran orangutan 280). Each BED also holds the CDR cluster (`cdr`, the
+one with the highest DiMeLo mean, CDRs chained across 500 kb) and the SF array (`hor_array`). Score calls with
+`--kinds cenpa`, and `scripts/score_cenpa.py TRUTH PREFIX` for hits, array hits and `--meth` cores inside the domain.
+The caller's related-family rule and the `--meth` core window were designed on these, so they measure fit, not
+held-out accuracy. The ONT CpG bedGraphs for `--meth` (from the lab's `<s>_ont2patched*.bw`) are on Lustre in
+`cdet/apes_cenpa/meth/`.
 
 **mouse_C57BL6J_t2t, mouse_CASTEiJ_t2t (mouse T2T, added 2026-12-16).** Keane et al. 2025 Nat Genet, GCA_964188535.1
 and GCA_964188545.1 (NCBI, md5-checked, recompressed to BGZF in `assemblies/mouse/`). All chromosomes are
@@ -239,7 +278,7 @@ higher-scoring family's locus beside a larger one (`REGION_GAP`).
 
 **Negatives / no-truth rows.** Pieris napi ilPieNapi1.2, Biston betularia ilBisBetu1.2, Vanessa cardui ilVanCard2.2
 (holocentric Lepidoptera); Juncus effusus lpJunEffu1.1 (monocentric,
-atlas class Satellite with 152 and 167 bp families). `truth_raw/cap_atlas_genome_classes.tsv` gives atlas classes
+atlas class Satellite with 152 and 167 bp families); three holocentric *Rhynchospora* (added 2026-12-28, NCBI assemblies in `assemblies/rhynchospora/`), controls for the satellite-based holocentric test: without `--lineage`, R. breviuscula and R. pubera are classed holocentric from their Tyba satellite (42-45 loci per chromosome, 1-2% in the largest locus, against 11.3 and 33% for the siamang's alpha, the test's one false positive), and R. tenuis (2 chromosomes) is classed satellite. `truth_raw/cap_atlas_genome_classes.tsv` gives atlas classes
 for 193 genomes as a silver standard for classification.
 
 ## Comparators

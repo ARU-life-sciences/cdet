@@ -166,6 +166,38 @@ dk = pd.read_csv(RAW / "donkey_cenpa_domains_recalled_EquAss-T2T_v2.tsv", sep="\
 rows = [(r.chrom, int(r.start), int(r.end), r.name, "cenh3") for r in dk.itertuples()]
 write("donkey_t2t", rows, ASM / "donkey_t2t.fa.gz.fai")
 
+# --- Horse T2T-horse1.0 (GCA_052818215.1): CENP-A domains RE-CALLED as for the donkey (horses D and S) --------
+hs = pd.read_csv(RAW / "horse_cenpa_domains_recalled_T2T-horse1.0.tsv", sep="\t")
+rows = [(r.chrom, int(r.start), int(r.end), r.name, "cenh3") for r in hs.itertuples()]
+write("horse_t2t", rows, ASM / "horse_t2t.fa.gz.fai")
+
+# --- Seven A. thaliana accessions: CENH3 domains RE-CALLED from ENA ChIP/input reads (held out) ----------------
+# arabidopsis_cenh3/ on Lustre (map_cenh3.sh, call_domains.py with K = 2): the first 10M pairs of each CENH3 ChIP and
+# input (PRJEB54889, Wlodzimierz et al. 2023; PRJEB94185, Genetics 2026) mapped with minimap2 -x sr to the accession's
+# own GenBank assembly; one domain per chromosome from all reads (MAPQ >= 0), 10 kb bins. Name = <acc>_Chr<n>_cenh3.
+at = pd.read_csv(RAW / "arabidopsis_cenh3_domains_recalled_PRJEB54889_PRJEB94185.tsv", sep="\t")
+for acc, g in at.groupby("accession", sort=False):
+    rows = [(r.chrom, int(r.start), int(r.end), f"{acc}_Chr{r.chr}_cenh3", "cenh3") for r in g.itertuples()]
+    write(f"ath_{acc}", rows, ASM / "arabidopsis" / f"{acc}.fa.gz.fai")
+
+# --- Five T2T apes, Eichler lab frozen repaired assemblies: CENP-A domains from DiMeLo-seq --------------------
+# scripts/ape_cenpa_domains.py (one row per chromosome, the primary assembly's haplotype) on the lab's DiMeLo-seq
+# 5 kb bedGraph, CUT&RUN (CENP-A/IgG, minQ1), CDR-Finder v1.3 calls and SF (active HOR) arrays; see SOURCES.md.
+# The repaired assemblies (<asm>.rep.fa.gz, scripts/fetch_ape_repaired.sh) have the primary's chromosome names.
+# Per chromosome: the DiMeLo domain (kind cenpa, or cenpa_weak if DiMeLo or CUT&RUN/CDR do not confirm it; none
+# are weak), the CDR cluster with the highest DiMeLo mean (cdr), and the SF array (hor_array).
+ap = pd.read_csv(RAW / "apes_cenpa_domains_t2t_primates_repaired.tsv", sep="\t", dtype=str)
+for asm, g in ap.groupby("assembly", sort=False):
+    rows = []
+    for r in g.itertuples():
+        s, e = map(int, r.cenpa.split("-"))
+        rows.append((r.chrom, s, e, f"{r.chrom}_cenpa", r.kind))
+        s, e = map(int, r.cdr.split("-"))
+        rows.append((r.chrom, s, e, f"{r.chrom}_cdr{r.cdr_n}", "cdr"))
+        s, e = map(int, r.hor_array.split("-"))
+        rows.append((r.chrom, s, e, f"{r.chrom}_hor", "hor_array"))
+    write(asm, rows, ASM / "primates" / f"{asm.removesuffix('_rep')}.rep.fa.gz.fai")
+
 # --- Six T2T apes, primary assemblies (T2T-Primates v2.0, siamang v2.1): CenSat v2.0 annotation ---------
 # GenomeArk <asm>_CenSat_v2.0.bb (CC0) converted with kentUtils bigBedToBed; BED9, both haplotypes, 0-based.
 # The active alpha-satellite array of each chromosome is named active_hor(...) (colour 153,0,0); every other
