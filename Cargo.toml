@@ -18,10 +18,10 @@ readme = "README.md"
 anyhow = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
-mmft = { version = "0.9", default-features = false }
+mmft = { version = "0.10.0", default-features = false }
 rayon = "1.10"
 mmst = "0.3.1"
-mmsat = { version = "0.4.0", default-features = false }
+mmsat = { version = "0.5.0", default-features = false }
 mm-io = { version = "0.2.1", features = ["clap"] }
 
 [build-dependencies]
